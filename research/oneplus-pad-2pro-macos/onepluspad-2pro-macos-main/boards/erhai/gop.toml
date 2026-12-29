@@ -1,0 +1,22 @@
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+# NativeGopDisplay takes geometry from the boot console.
+[arm-io.gop-display.string]
+compatible = "paravirtualizedgraphics,gpu"
+framebuffer-format = "x8r8g8b8"
+
+[arm-io.gop-display.u32]
+native-gop-display = 1
+framebuffer-width = 3392
+framebuffer-height = 2400
+framebuffer-stride = 13568
+panel-width-mm = 274
+panel-height-mm = 193
+
+[arm-io.gop-display.u64]
+framebuffer-base = 0xfc800000
+framebuffer-size = 0x2b00000
+
+# Without this CoreBrightness takes the machine for one with a colour sensor and offers True Tone even while no light sensor reports a
+# colour, which tints the panel warm for good. A light sensor that does report one says so itself, with its crgb property.
+[arm-io.aop.iop-aop-nub.als.u32]
+als-supports-color = 0

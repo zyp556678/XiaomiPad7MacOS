@@ -1,0 +1,103 @@
+{
+  "name": "v2_s2_app_switch_matrix",
+  "description": "V2 S2: Rapid cold/warm launch + 5-app rotation switch latency matrix (P50/P95/P99) matched by Bundle ID under 4-core CPU pulse bursts",
+  "profile": "interactive_perf",
+  "power_source": "battery",
+  "lightweight": true,
+  "thermal_gate": {
+    "shell_max_c": 35.0,
+    "die_max_c": 56.0,
+    "timeout_s": 180
+  },
+  "vars": {
+    "switch_iters": "20"
+  },
+  "fixtures": ["scroll_feed.html"],
+  "background_workloads": [
+    {
+      "type": "cpu_pulse",
+      "name": "bg_pulse_4c",
+      "workers": 4,
+      "duty_pct": 75,
+      "period_ms": 200
+    }
+  ],
+  "slo": {
+    "max_switch_p50_ms": 350.0,
+    "max_switch_p95_ms": 650.0,
+    "max_switch_p99_ms": 900.0,
+    "min_perf_mhz_mean": 1900.0,
+    "max_ui_hangs": 0
+  },
+  "phases": [
+    {
+      "name": "cold_launch_notes",
+      "type": "launch_app",
+      "app": "Notes",
+      "bundle_id": "com.apple.Notes",
+      "cold": true,
+      "post_wait_s": 2
+    },
+    {
+      "name": "cold_launch_terminal",
+      "type": "launch_app",
+      "app": "Terminal",
+      "bundle_id": "com.apple.Terminal",
+      "cold": true,
+      "post_wait_s": 2
+    },
+    {
+      "name": "cold_launch_textedit",
+      "type": "launch_app",
+      "app": "TextEdit",
+      "bundle_id": "com.apple.TextEdit",
+      "cold": true,
+      "post_wait_s": 2
+    },
+    {
+      "name": "cold_launch_settings",
+      "type": "launch_app",
+      "app": "System Settings",
+      "bundle_id": "com.apple.systempreferences",
+      "cold": true,
+      "post_wait_s": 2
+    },
+    {
+      "name": "open_safari_feed",
+      "type": "open_fixture",
+      "fixture": "scroll_feed.html",
+      "query": "cards=900&js_ms=1.2",
+      "app": "Safari",
+      "clean_safari_state": true,
+      "post_wait_s": 3
+    },
+    {
+      "name": "s2_five_app_switch_rotation",
+      "type": "interactive_loop",
+      "target_hz": 60,
+      "iterations": "{{switch_iters}}",
+      "fb_perf": true,
+      "sys_trace_ms": 100,
+      "hang_check": true,
+      "hang_check_apps": ["Safari"],
+      "switch_apps": [
+        {"app": "Safari", "bundle_id": "com.apple.Safari"},
+        {"app": "Notes", "bundle_id": "com.apple.Notes"},
+        {"app": "Terminal", "bundle_id": "com.apple.Terminal"},
+        {"app": "TextEdit", "bundle_id": "com.apple.TextEdit"},
+        {"app": "System Settings", "bundle_id": "com.apple.systempreferences"}
+      ],
+      "actions": [
+        {"op": "swipe", "direction": "up", "distance": 0.40, "ms": 180},
+        {"op": "sleep", "ms": 220}
+      ]
+    }
+  ],
+  "teardown": [
+    {"type": "quit_app", "app": "Safari"},
+    {"type": "quit_app", "app": "Notes"},
+    {"type": "quit_app", "app": "Terminal"},
+    {"type": "quit_app", "app": "TextEdit"},
+    {"type": "quit_app", "app": "System Settings"}
+  ]
+}

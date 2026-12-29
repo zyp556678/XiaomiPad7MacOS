@@ -1,0 +1,194 @@
+name: PR Gate (Hygiene + Gate C)
+
+# Security & performance design:
+# - Uses `pull_request` (NEVER `pull_request_target`): runs in an unprivileged,
+#   read-only sandbox with zero access to repository secrets or write tokens.
+# - Uses ONLY standard GitHub-hosted runners (`ubuntu-latest`, `macos-latest`),
+#   which are free and unmetered for public repositories (never larger runners).
+# - Fast-path split: all portable C++/C (ASan+UBSan) and Python Gate C suites run
+#   on `ubuntu-latest` (~20-30s, zero macOS runner queue). `macos-latest` runs ONLY
+#   the Swift/ObjC/macOS-only suites and ONLY when a Ready (non-draft) PR touches
+#   Swift/ObjC/OTA/macOS CI files (or a Draft PR carries the `run-macos-ci` label,
+#   or on manual `workflow_dispatch`), avoiding 15-minute macOS runner queue
+#   cancellations on Draft pushes and pure Linux/Python PRs.
+# - Restores Gate C content-hash cache via `actions/cache@v4` (every cache hit is
+#   still verified by per-suite source+header+flag SHA-256 inside preflight_audit.py).
+# - `pr-gate-summary` remains the single stable required check for branch protection.
+
+on:
+  pull_request:
+    branches: [main]
+    types: [opened, synchronize, reopened, ready_for_review]
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: pr-gate-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  hygiene:
+    name: Hygiene & Redline Check
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      run_gate_c: ${{ steps.check.outputs.run_gate_c }}
+      run_gate_c_macos: ${{ steps.check.outputs.run_gate_c_macos }}
+    steps:
+      - name: Checkout (shallow, no persisted credentials)
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+
+      - name: Run PR hygiene, redline, and syntax checks
+        id: check
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          set -euo pipefail
+
+          if [[ "$EVENT_NAME" == "workflow_dispatch" ]]; then
+            echo "run_gate_c=true" >> "$GITHUB_OUTPUT"
+            echo "run_gate_c_macos=true" >> "$GITHUB_OUTPUT"
+            echo "### PR Hygiene: skipped (manual workflow_dispatch); running full Gate C (Linux + macOS)." >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+
+          # For `pull_request`, actions/checkout checks out the synthetic merge commit
+          # whose first parent (HEAD^1) is the target base branch.
+          if git rev-parse --verify --quiet HEAD^1^{commit} >/dev/null; then
+            BASE_REF="HEAD^1"
+          elif [[ -n "$PR_BASE_SHA" ]]; then
+            git fetch --no-tags --depth=1 origin "$PR_BASE_SHA"
+            BASE_REF="$PR_BASE_SHA"
+          else
+            # Initial commit with no parent
+            echo "run_gate_c=true" >> "$GITHUB_OUTPUT"
+            echo "run_gate_c_macos=true" >> "$GITHUB_OUTPUT"
+            echo "### PR Hygiene: skipped (no parent commit)." >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+
+          # Independent highlight if a PR edits CI workflows or audit gates themselves.
+          SENSITIVE_EDITS="$(git diff --name-only "$BASE_REF..HEAD" -- \
+            .github/ \
+            scripts/check_pr_hygiene.py \
+            scripts/preflight_audit.py \
+            board/opd2515/scripts/build-opd2515-drivers.py || true)"
+          if [[ -n "$SENSITIVE_EDITS" ]]; then
+            {
+              echo "> [!WARNING]"
+              echo "> This PR modifies CI workflows or audit gates. Maintainer must inspect these files carefully:"
+              while IFS= read -r f; do
+                [[ -n "$f" ]] && echo "> - \`$f\`"
+              done <<< "$SENSITIVE_EDITS"
+              echo
+            } >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+          # Run checker and capture markdown summary without masking exit code.
+          set +e
+          python3 scripts/check_pr_hygiene.py \
+            --base "$BASE_REF" \
+            --head HEAD \
+            --github-output "$GITHUB_OUTPUT" \
+            --markdown > /tmp/pr-hygiene.md
+          RC=$?
+          set -e
+
+          cat /tmp/pr-hygiene.md
+          cat /tmp/pr-hygiene.md >> "$GITHUB_STEP_SUMMARY"
+          exit "$RC"
+
+  gate-c-linux:
+    name: Gate C (Linux C++/C/Python Fast Path)
+    runs-on: ubuntu-latest
+    needs: hygiene
+    if: needs.hygiene.outputs.run_gate_c == 'true'
+    timeout-minutes: 10
+    steps:
+      - name: Checkout (shallow, no persisted credentials)
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Restore Gate C content-hash cache (Linux)
+        uses: actions/cache@v4
+        with:
+          path: board/opd2515/.cache/gate_c
+          key: gate-c-linux-${{ runner.arch }}-${{ hashFiles('scripts/preflight_audit.py', 'tests/**', 'board/opd2515/package/**', 'scripts/*.py') }}
+          restore-keys: |
+            gate-c-linux-${{ runner.arch }}-
+
+      - name: Run portable Gate C real-source host unit tests
+        run: |
+          set -euo pipefail
+          python3 scripts/preflight_audit.py --public --gate-c-only --suite-filter portable
+
+  gate-c-macos:
+    name: Gate C (macOS Swift/ObjC/OTA)
+    runs-on: macos-latest
+    needs: hygiene
+    if: >-
+      needs.hygiene.outputs.run_gate_c_macos == 'true' &&
+      github.event_name != 'push' &&
+      (github.event.pull_request.draft != true || contains(github.event.pull_request.labels.*.name, 'run-macos-ci'))
+    timeout-minutes: 20
+    steps:
+      - name: Checkout (shallow, no persisted credentials)
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Restore Gate C content-hash cache (macOS)
+        uses: actions/cache@v4
+        with:
+          path: board/opd2515/.cache/gate_c
+          key: gate-c-macos-${{ runner.arch }}-${{ hashFiles('scripts/preflight_audit.py', 'tests/*.swift', 'tests/*.mm', 'tests/test_ota_pipeline.py', 'tools/tablet/**') }}
+          restore-keys: |
+            gate-c-macos-${{ runner.arch }}-
+
+      - name: Run macOS-only Gate C host unit tests
+        run: |
+          set -euo pipefail
+          python3 scripts/preflight_audit.py --public --gate-c-only --suite-filter macos-only
+
+  pr-gate-summary:
+    name: PR Gate Summary
+    runs-on: ubuntu-latest
+    if: always()
+    needs: [hygiene, gate-c-linux, gate-c-macos]
+    timeout-minutes: 2
+    steps:
+      - name: Evaluate required gate results
+        env:
+          HYGIENE_RESULT: ${{ needs.hygiene.result }}
+          GATE_C_LINUX_RESULT: ${{ needs.gate-c-linux.result }}
+          GATE_C_MACOS_RESULT: ${{ needs.gate-c-macos.result }}
+        run: |
+          set -euo pipefail
+          echo "hygiene=${HYGIENE_RESULT}"
+          echo "gate-c-linux=${GATE_C_LINUX_RESULT}"
+          echo "gate-c-macos=${GATE_C_MACOS_RESULT}"
+
+          if [[ "$HYGIENE_RESULT" != "success" ]]; then
+            echo "ERROR: Hygiene & Redline Check did not succeed (${HYGIENE_RESULT})." >&2
+            exit 1
+          fi
+          if [[ "$GATE_C_LINUX_RESULT" != "success" && "$GATE_C_LINUX_RESULT" != "skipped" ]]; then
+            echo "ERROR: Gate C (Linux) did not succeed (${GATE_C_LINUX_RESULT})." >&2
+            exit 1
+          fi
+          if [[ "$GATE_C_MACOS_RESULT" != "success" && "$GATE_C_MACOS_RESULT" != "skipped" ]]; then
+            echo "ERROR: Gate C (macOS) did not succeed (${GATE_C_MACOS_RESULT})." >&2
+            exit 1
+          fi
+          echo "All required PR gates passed."

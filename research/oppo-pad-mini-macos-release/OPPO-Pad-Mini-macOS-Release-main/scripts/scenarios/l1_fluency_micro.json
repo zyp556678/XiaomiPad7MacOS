@@ -1,0 +1,103 @@
+{
+  "name": "l1_fluency_micro",
+  "description": "L1 deterministic 120Hz fluency micro-benchmark: local heavy scroll feed + glass blur dashboard under controlled 4-core CPU pulse, zero observer-effect stutter",
+  "profile": "micro_bench",
+  "power_source": "battery",
+  "lightweight": true,
+  "thermal_gate": {
+    "shell_max_c": 34.0,
+    "die_max_c": 54.0,
+    "timeout_s": 180
+  },
+  "vars": {
+    "workers": "4",
+    "duty_pct": "70",
+    "scroll_s": "25",
+    "glass_s": "20"
+  },
+  "fixtures": ["scroll_feed.html", "glass_dashboard.html"],
+  "background_workloads": [
+    {
+      "type": "cpu_pulse",
+      "name": "bg_cpu_4w",
+      "workers": "{{workers}}",
+      "duty_pct": "{{duty_pct}}",
+      "period_ms": 200
+    }
+  ],
+  "slo": {
+    "min_active_fps": 52.0,
+    "max_p99_ms": 22.0,
+    "max_jank33_pct": 2.0,
+    "max_in2photon_p95_ms": 28.0,
+    "min_perf_mhz_mean": 1800.0,
+    "max_ui_hangs": 0
+  },
+  "phases": [
+    {
+      "name": "open_scroll_feed",
+      "type": "open_fixture",
+      "fixture": "scroll_feed.html",
+      "query": "cards=900&js_ms=1.2",
+      "app": "Safari",
+      "clean_safari_state": true,
+      "post_wait_s": 4
+    },
+    {
+      "name": "scroll_inertia_60hz",
+      "type": "interactive_loop",
+      "target_hz": 60,
+      "duration_s": "{{scroll_s}}",
+      "fb_perf": true,
+      "sys_trace_ms": 100,
+      "hang_check": true,
+      "actions": [
+        {"op": "swipe", "direction": "up", "distance": 0.48, "ms": 200},
+        {"op": "sleep", "ms": 1300},
+        {"op": "swipe", "direction": "up", "distance": 0.48, "ms": 200},
+        {"op": "sleep", "ms": 1300},
+        {"op": "swipe", "direction": "down", "distance": 0.48, "ms": 200},
+        {"op": "sleep", "ms": 1300}
+      ]
+    },
+    {
+      "name": "open_glass_dashboard",
+      "type": "open_fixture",
+      "fixture": "glass_dashboard.html",
+      "app": "Safari",
+      "clean_safari_state": true,
+      "post_wait_s": 3
+    },
+    {
+      "name": "glass_blur_compose_60hz",
+      "type": "sustain",
+      "target_hz": 60,
+      "duration_s": "{{glass_s}}",
+      "fb_perf": true,
+      "sys_trace_ms": 100,
+      "slo": {
+        "max_in2photon_p95_ms": null
+      }
+    },
+    {
+      "name": "native_120hz_scroll",
+      "type": "jank_bench",
+      "jb_scenario": "scroll_list",
+      "target_hz": 120,
+      "duration_s": 18,
+      "fb_perf": true,
+      "sys_trace_ms": 100,
+      "slo": {
+        "min_active_fps": 95.0,
+        "min_native_fps": 95.0,
+        "max_p99_ms": 12.5,
+        "max_jank16_pct": 2.0,
+        "max_jank33_pct": 0.5,
+        "max_in2photon_p95_ms": null
+      }
+    }
+  ],
+  "teardown": [
+    {"type": "quit_app", "app": "Safari"}
+  ]
+}

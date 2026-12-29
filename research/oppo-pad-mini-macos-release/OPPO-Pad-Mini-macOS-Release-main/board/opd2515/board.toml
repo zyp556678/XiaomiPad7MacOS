@@ -1,0 +1,414 @@
+# UniXNU Format 2 board description for OPPO Pad Mini (OPD2515 / OP6548L1).
+#
+# Hardware facts verified from live OPD2515 device tree (capture/live.dts):
+# - SoC: Qualcomm SM8845P ("Alor" / Molokai / canoe), soc_id = 727
+# - CPU: 8-core Oryon (Cluster 0: 0x000..0x500, Cluster 1: 0x10000..0x10100), FEAT_PAuth (paca/pacg)
+# - GICv3: GICD 0x17000000 (0x10000), GICR 0x17080000 (0x200000, stride 0x40000)
+# - Timer: 19.2 MHz ARMv8 generic timer; PSCI 1.0 (smc); Gunyah in EL2, XNU in EL1
+# - RAM window: 6 GiB clean high-DDR window @ 0x9_8000_0000 .. 0xB_0000_0000
+# - Display: BOE XN254 1680x2520, cont_splash_region @ 0xFC800000 (0x2B00000)
+#
+# Safety redline: bring-up uses `fastboot boot` in RAM only. Never flash/erase/format
+# boot_a, abl_*, xbl_*, efisp, persist, or userdata, and never write a userdata tail log.
+
+schema_version = 2
+
+[board]
+name = "opd2515"
+soc = "SM8845"
+soc_source = "sm8845"
+os_profile = "macos-27.3-26C5035r"
+description = "OPPO Pad Mini (OPD2515 / OP6548L1, Qualcomm SM8845P / Alor, 12 GB RAM)"
+kit = "opd2515"
+
+[components]
+include = [
+  "ArmDTPlatform",
+  "ArmCpu",
+  "GopFramebuffer",
+  "AppleKeyStoreState",
+  "SoftwareAES",
+  "RamBlock",
+  "QcomGeniSpi",
+  "VerifiedRoot",
+  "XnuPrelink",
+  "DarwinBoot",
+]
+
+[kernel]
+defconfig = "opd2515_macos_defconfig"
+archives = [
+  "build-corecrypto-14.py",
+  "build-corecrypto-14.py --namespace",
+  "component:ArmDTPlatform",
+  "component:ArmCpu",
+  "build-libpthread-kernel.py",
+  "build-opd2515-drivers.py",
+]
+config_fragments = [
+  "arch:configs/common.config",
+  "soc:configs/sm8845.config",
+  "os:configs/macos.config",
+]
+patch_series = [
+  "arch:patches/xnu/series",
+  "soc:patches/xnu/series",
+  "os:patches/xnu/series",
+  "device:patches/xnu/series",
+]
+
+[kernel.embedded_components]
+AppleKeyStoreState = "build-opd2515-drivers.py"
+SoftwareAES = "build-opd2515-drivers.py"
+GopFramebuffer = "build-opd2515-drivers.py"
+RamBlock = "build-opd2515-drivers.py"
+QcomGeniSpi = "build-opd2515-drivers.py"
+
+# Apple's own drivers beside the ones the macOS profile lists (its "roots"; UniXNU appends extra_args to the same command).
+# A driver that is here only because another one needs its code loses its IOKit personalities, so everything that has to find its
+# hardware by itself is a root of its own.
+#
+# Network shares:
+#   smbfs                  Windows and NAS shares, Time Machine to a NAS; brings kext.triggers and kec.Compression with it
+#   autofs                 /net, /home and the automounter's maps
+#   webdav                 "Connect to Server" with http(s)://
+# Not here: nfs. It needs an XnuPrelink that knows seven pointers into the kernel's _vttoif_tab, without them the prelink step stops with "missing".
+#
+# The code stays where it lies in Apple's collection. These lie last in it, where our own kernel's code starts without them: XnuPrelink then
+# puts that code behind them, 0x16c000 higher.
+[kernel.prelink]
+extra_args = [
+  "--root", "com.apple.filesystems.smbfs",
+  "--root", "com.apple.filesystems.autofs",
+  "--root", "com.apple.filesystems.webdav",
+  # VPN (L2TP / PPTP / PPPoE, Refs #269):
+  "--root", "com.apple.nke.ppp",
+  "--root", "com.apple.nke.l2tp",
+  "--root", "com.apple.nke.pppoe",
+]
+
+[device_tree]
+source = "device:dts/opd2515.dts"
+include_dirs = ["soc:dts"]
+
+[bootimg.image]
+# Header v0 accepted by OPD2515 GBL/BDS for `fastboot boot`.
+base = 0x10000000
+kernel_offset = 0x8000
+ramdisk_offset = 0x01000000
+tags_offset = 0x100
+pagesize = 4096
+header_version = 0
+
+[[bootimg.dtb_node]]
+path = "/reserved-memory/splash_region"
+props = [
+  { name = "label", type = "s", value = "cont_splash_region" },
+  { name = "reg", type = "x", value = ["0x0", "0xfc800000", "0x0", "0x2b00000"] },
+]
+
+[payload]
+volume = "OPD2515"
+size_mib = 184
+root_policies = "{tree}/build/opd2515-drivers/root-policies.bin"
+loader = "firmware"
+title = "OPPO Pad Mini (OPD2515) - macOS 27.3 XNU"
+# Low-DDR bank (2 GiB) in hardware DTS; DarwinBoot dynamically spans the full ~9.8 GiB
+# high-DDR bank via owned_memory_excluded_ranges and offers free low-DDR pages via memory-outside.
+dram_size = "0x80000000"
+panic_screen = false
+tools = true
+timeout = 3
+# Signed-text fixups applied when each page passes code-signing validation:
+# 1. WindowServer presents 8-bit BGRA so GopFramebuffer CPU presenter can scan out directly
+#    (26C5035r dyld_shared_cache_arm64e.03 offset 0x5de1134: tbnz w8, #0 -> nop).
+# 2. QuartzCore IOMFBDisplay::clone_update (26C5035r dyld_shared_cache_arm64e.03 +0x5dfde50):
+#    replace `orr w3, w22, w8, lsl #12` with `mov w3, w22` so CADeviceIsVirtualized=1 does not set
+#    copy_surface flag bit 12 (0x1000), which otherwise forces HW-only M2Scaler (absent) and disables
+#    MetalContext::copy_surface GPU fallback, causing Display Mirroring to freeze.
+# 3. QuartzCore IOMFBDisplay::use_assembly_surface() const (26C5035r
+#    dyld_shared_cache_arm64e.03 +0x5de5d24, VA 0x18e1e5d24): replace `tbnz w9, #0, 0x18e1e5d84`
+#    (09030037, CA_DISABLE_DISPLAY_SCALING) with `b 0x18e1e5d84` (18000014 -> `mov w0, #1`).
+#    Guarded by `tbz w9, #4, 0x18e1e5d3c` on `this+0x428` (render rect != physical output rect),
+#    so scaled HiDPI modes (e.g. 2.5x 1344x2016 / 2.625x 1280x1920 unlocked by RGBLayer_MaxScale=2)
+#    force GPU assembly (`CA::OGL::MetalContext::copy_surface` -> `CA::OGL::Context::copy_surface`)
+#    to produce a 1:1 1680x2520 surface for NativeLegacyDisplay direct scanout. When the render
+#    rect equals the physical output rect (e.g. native 2.0x 1680x2520), `tbz w9, #4` skips this
+#    patch and does not force extra GPU assembly.
+# 4. appstoreagent MacLaunchServicesCatalog (26C5035r +0x6d3388): scan @"/System/Volumes/Data"
+#    so Mac App Store recognizes installed apps across separate System/Data APFS containers.
+text_fixups = [
+  "dyld_shared_cache_arm64e.03,5de1134,08060037,1f2003d5",
+  "dyld_shared_cache_arm64e.03,5dfde50,c332082a,e303162a",
+  "dyld_shared_cache_arm64e.03,5de5d24,09030037,18000014",
+  "appstoreagent,6d3388,412a009021801f91,c12a009021803391",
+  # CoreUI CUICreateDisplayShapeAndComputeCornerRadius (26C5035r):
+  # Suppress part=9 (Dynamic Island) on Eraserhead_1986 so only the 4 continuous rounded corners
+  # are published, avoiding SLCADisplay safe_aperture_rect letterboxing and touch scaling.
+  "dyld_shared_cache_arm64e.03,6fcd28c,3f270071,3f230071",
+  "dyld_shared_cache_arm64e.03,6fcd7b4,400900b4,4a000014",
+  # SkyLight WS::Displays::Display::evaluate_display_parts (26C5035r):
+  # 1. Replace `r_mm * (affine.a + affine.c)` with rotation-invariant `r_mm * 2.25 * sqrt(affine.a * affine.d)`
+  #    across TR/TL/BL/BR so all 4 corners report OPD2515's physical 117 px radius (58.7 pt @ 2x) identically
+  #    in 0/90/180/270 deg and across HiDPI scales, while keeping external rectangular displays (r_mm=0) at 0.
+  # 2. Compute orientation-aware, HiDPI-proportional Menu Bar height on rounded-corner displays
+  #    (+0x246c614..+0x246c637) from Display.tl_corner_radius (58.71 pt @ 2x, 0.0 on flat/external
+  #    monitors -> falls through to macOS default 30 pt):
+  #    - Portrait  (w <= h, top camera punch-hole): `floor(r * 17/16)` = 62 pt (124 px @ 2x, 124 pt @ 1x),
+  #      horizontally centering menu bar glyphs directly on the camera hole.
+  #    - Landscape (w >  h, no top camera hole): `floor(r * 11/16)` = 40 pt (80 px @ 2x), sleek height
+  #      just above macOS default 30 pt.
+  "dyld_shared_cache_arm64e.01,246c398,01e4006f0820601ea0000054614e40fd,614e40fd625a40fd2108621e21c0611e",
+  "dyld_shared_cache_arm64e.01,246c3a8,625640fd0208621e2108401f,0250601e0008621e2108601e",
+  "dyld_shared_cache_arm64e.01,246c40c,01e4006f0820601ea0000054614e40fd,614e40fd625a40fd2108621e21c0611e",
+  "dyld_shared_cache_arm64e.01,246c41c,625640fd0208621e2108401f,0250601e0008621e2108601e",
+  "dyld_shared_cache_arm64e.01,246c480,01e4006f0820601ea0000054614e40fd,614e40fd625a40fd2108621e21c0611e",
+  "dyld_shared_cache_arm64e.01,246c490,625640fd0208621e2108401f,0250601e0008621e2108601e",
+  "dyld_shared_cache_arm64e.01,246c4f4,01e4006f0820601ea0000054614e40fd,614e40fd625a40fd2108621e21c0611e",
+  "dyld_shared_cache_arm64e.01,246c504,625640fd0208621e2108401f,0250601e0008621e2108601e",
+  "dyld_shared_cache_arm64e.01,246c614,e00313aa2efeff9720010034603640fd,60ca40fd0820601e2d010054610a546d",
+  "dyld_shared_cache_arm64e.01,246c624,613e40fd481f00b002c145fd2108621e,2020621e01d06c1e02306e1e21cc621e",
+  "dyld_shared_cache_arm64e.01,246c634,0004421f,0008611e",
+  # SkyLight ATLM cursor corner restriction (26C5035r):
+  # 1. get_simplified_corner_path (+0x24c06e4..+0x24c0773, 9 chunks): build each of the 4 corner
+  #    exclusion polygons from its exact CoreUI corner endpoints (pts[0], pts[1], pts[9]) scaled to
+  #    rotation-invariant L = sqrt(2 * len1 * len2) (68.24 pt = 136.5 px @ 2x; quadratic Bezier midpoint
+  #    depth = 34.12 px vs R=117 px physical glass depth 34.27 px, error 0.15 px across all 4 rotations).
+  # 2. WSCursorRestriction (+0x24c0af8): commit the projected corner point back into *cursor_pt
+  #    (`tbnz w0, #0, #44` -> `tbnz w0, #0, #36`) so the cursor physically slides along all 4 rounded
+  #    corners instead of traveling into the invisible corner glass outside the OLED active area.
+  "dyld_shared_cache_arm64e.01,24c06e4,9f060071ac02005434050035e81b40f9,e81b40f9081540f90001c03d0088614e",
+  "dyld_shared_cache_arm64e.01,24c06f4,081540f90005406de00313aa010080d2,0105c03d0225c03d21d4e04e42d4e04e",
+  "dyld_shared_cache_arm64e.01,24c0704,83f95e95e81b40f9081540f90911168b,23f8e04e44f8e04e63d8707e84d8707e",
+  "dyld_shared_cache_arm64e.01,24c0714,2005406de802639e2138681ee00313aa,6508641ea528651ea5c0611ea318631e",
+  "dyld_shared_cache_arm64e.01,24c0724,010080d22af95e95e81b40f9081540f9,a418641e051ca04e061ca04e2510c34f",
+  "dyld_shared_cache_arm64e.01,24c0734,0005406d4b0000149f0a007141060054,4610c44fe51b00ad0840601e0104185e",
+  "dyld_shared_cache_arm64e.01,24c0744,e81b40f9081540f90005406de00313aa,2940601ee00313aa010080d270f95e95",
+  "dyld_shared_cache_arm64e.01,24c0754,010080d26ef95e95e81b40f9081540f9,e007406de00313aa010080d21cf95e95",
+  "dyld_shared_cache_arm64e.01,24c0764,0911168b2005406de00313aa010080d2,0041601e2141601ee20f416d40000014",
+  "dyld_shared_cache_arm64e.01,24c0af8,60010037,20010037",
+  # MenuBarAgent (arm64e fat slice 0) & AppKit NSMenuBarRepresentation (26C5035r):
+  # Raise outer leading/trailing Menu Bar margins and fit bounds from +/-20.0 pt to +/-31.0 pt
+  # (62 px @ 2x), giving generous symmetrical corner clearance (~24 px from the 117 px bezel arc)
+  # at sleek 40 pt landscape height while keeping hit-testing aligned.
+  "MenuBarAgent,436410,0290761e,02f0771e",
+  "MenuBarAgent,447874,0090661e,00f0671e",
+  "MenuBarAgent,44802c,0090661e,00f0671e",
+  "MenuBarAgent,448604,0090761e,00f0771e",
+  "MenuBarAgent,448e74,0190661e,01f0671e",
+  "MenuBarAgent,448e9c,0290761e,02f0771e",
+  "dyld_shared_cache_arm64e.03,263f27c,0090661e,00f0671e",
+  # Sharing.framework -[SFDevice updateWithRPIdentity:] (26C5035r dyld_shared_cache_arm64e.07 +0x62c9ff8):
+  # Patch ONLY the `tbz w0, #0, +0x2c` (60010036 -> nop 1f2003d5) guard inside `case 2 (SameAccountDevice)`
+  # so cryptographically verified same-account BLE peers set DF 0x08 <MyiCloud> -> SF 0x80000 <Owner>
+  # when Apple IDS returns 6001 (ServerRegistrationUnsupported), without altering SFDeviceIsVirtualMachine()
+  # globally (preserving real WPNearby BLE).
+  "dyld_shared_cache_arm64e.07,62c9ff8,60010036,1f2003d5",
+  # sharingd -[SDHotspotAgent _companionLinkShouldStart] (26C5035r fat slice 0 +0x116e8):
+  # Patch `b.lt +0x10` (8b000054 -> nop 1f2003d5) after `_idsTetheringHostDeviceCount < 1` so Instant Hotspot
+  # starts RPCompanionLinkClient over encrypted RPIdentity when Browser==YES, Pref==NO, and ManateeAvailable==YES
+  # even while IDSService.devices is empty due to IDS 6001 (ServerRegistrationUnsupported).
+  "sharingd,116e8,8b000054,1f2003d5",
+  # rapportd RPRemoteDisplayDaemon BLE device found + camera capabilities (26C5035r fat slice 0 +0xcf2ec, +0xdb3bc):
+  # 1. +0xcf2ec: `cbnz x20, +0xac` (740500b5 -> b +0xac 2b000014) after verifying MyiCloud (DF 0x08) so verified
+  #    same-account BLE peers enter the existing null-safe `cbz x20` path at +0xcb3a8 instead of being dropped.
+  # 2. +0xdb3bc: `b.eq +0x238` (c0110054 -> nop 1f2003d5) after `tst statusFlags, #0x3000000000` (wired USB)
+  #    so verified MyiCloud BLE peers enter the existing null-safe `[device model]` camera capabilities query
+  #    path at +0xd7428 over encrypted Rapport RPIdentity for wireless Continuity Camera.
+  "rapportd,cf2ec,740500b5,2b000014",
+  "rapportd,db3bc,c0110054,1f2003d5",
+  # rapportd AirDrop _appSvcPrePair._tcp bidirectional discovery fixups (26C5035r fat slice 0):
+  # 1. +0xf77cc (0x1000f37cc): `b.ne +0xb8` (c1050054 -> b.ne +0xc 61000054) in RPPairingClient
+  #    activeBrowserEndpoints update so SameAccountDevice (type==2) peers without BLE Type 16
+  #    fall through to the `identity == nil` PairingMode|AirDropUsable (0x8080000000) path
+  #    (accepted by sharingd isAirDropable) instead of being dropped.
+  # 2. +0x1290b4 (0x1001250b4): `mov x0, x26` (e0031aaa -> mov x0, xzr e0031faa) in
+  #    RPPairingDistributedActor Server PairVerifySign so _appSvcPrePair._tcp does not sign M2
+  #    with iCloud-synced RPIdentity-Self (which unpatched Mac/iPhone verify as SameAccountDevice
+  #    type==2 and drop at `cmp w0, #0xf; b.ne skip`), exposing Pad in Everyone mode without
+  #    touching CLinkD (port 49633).
+  "rapportd,f77cc,c1050054,61000054",
+  "rapportd,1290b4,e0031aaa,e0031faa",
+]
+# Stage 3: ~10.32 GiB RAM, 8-core SMP, GopFramebuffer (CPU scanout), AppleKeyStoreState, SoftwareAES,
+# owner-verified RO UFS root windows (wr=0), 2 GiB volatile sparse Data RAM disk, apfs_boot_util shim,
+# and live USB-C CDC-ACM console.
+kernel_args = [
+  "cpus=8",
+  "smp=1",
+  "armcpu-self-ipi=1",
+  "armcpu-edge=1",
+  "debug=0x14e",
+  "kt_fixed_zones=120",
+  "-no_slto_panic",
+  "sched_preemption_disable_debug_mode=0",
+  "interrupt-masked-debug-mode=0",
+  "disable-watchdogd=1",
+  "use_contiguous_hint=0",
+  "reclaim-bs=1",
+  "outside-splash-tail=0",
+  "acm_fastsim=1",
+  "offline-mobile-graphics-load=1",
+  "offline-legacy-register=1",
+  "offline-legacy-gop=1",
+  "offline-legacy-unit-scale=2",
+  "offline-legacy-pm=1",
+  "offline-legacy-validate=1",
+  "offline-legacy-transfer=1",
+  "offline-legacy-cpu-present=1",
+  "offline-legacy-phase=4",
+  "dpu-scanout=2",
+  "vsync=120",
+  "vsync-fixed=1",
+  "fb-half=2",
+  "ca-triple-buffer=1",
+  # Keep ca-free-wakeup off: AdrenoMetal's nextWakeupTime hook freezes refresh=1/vsync (8.33ms) at boot,
+  # throttling non-120 Hz modes (60->49, 90->74, 144->120 fps); aligned with UniXNU-sheng 80f5551c.
+  "ci-mps=0",
+  "ethernet=1",
+  "offline-key-events=1",
+  "aks=1",
+  "native-source-storage=1",
+  "gpu-addon=1",
+  "gpu-bundle-system=1",
+  "apfs-boot-shim=1",
+  "boot-payload-release=1",
+  "cs-lazy=1",
+  "no-lc=1",
+  "timebase-hz=24000000",
+  "timebase-user=1",
+  "usbcon=1",
+  "usbnet=1",
+  "ufsprobe=1",
+  "data-persist=2",
+  # gpuprobe=215 (7 | 0x10 ACD | 0x40 GPU+HTW LLCC | 0x80 CPUSS LLCC): Wave 3A ACD + Wave 3B GPU/HTW LLCC (SCID 9/11) + Wave 4 T4.1 CPUSS LLCC (SCID 1 4.5MiB; reproducible E3 -15.5%..-20.8% 16MiB lat, -12.7% 8MiB lat, +6.3%..+14.4% 64MiB BW, 0 SMMU faults; 0x20 ACTLR kept OFF).
+  "gpuprobe=215",
+  "touchprobe=2",
+  "touchmode=1",
+  "buttons=1",
+  "tu-cb=0",
+  "rproc=3",
+  # Note: vmm-hide (including Apple ID / FairPlay / APNs / IDS / BT / AirDrop / AirPlay daemons)
+  # lives in PE_builtin_boot_args (KeyStoreProbe.cpp) so kernel_args stays well under 1023 B;
+  # passing an explicit vmm-hide=... on the command line overrides it.
+  "awdl=1",
+  "bt=1",
+  "opd-stage7=2",
+  # Hang watchdog: a kernel that stands still restarts at most 30 s after its last sign of life instead of waiting for the power key. A crash
+  # then leaves no memory dump (05c6:900e) behind. During a sleep the sleep's own guard has the timer. See Opd2515Dog.cpp and XNU patch 0048,
+  # which reads it from this line before the built-in arguments can be read. The other switches (platform-sleep, opd-gpu-restart, opd-dispidle,
+  # opd-quiet) are on in PE_builtin_boot_args (KeyStoreProbe.cpp); each can be written here with =0.
+  "opd-dog=1",
+  # SuperVOOC v5 67W fast charging (dual SC8547D 2:1 CP + WAS4783, fail-closed on USB data hosts,
+  # capped by stock live.dts svooc_charge_strategy SOC/temp/VBAT curve, 1s HW WDT, A3.3 80% gate).
+  # Set opd-fastchg=0 (or `sudo sysctl -w kern.opd2515_fastchg=0`) to disable.
+  "opd-fastchg=61",
+  "vt-paravirt=1",
+  # Dev fastboot-boot cold-boot auto-login gate (paired with tablet `opd-unlock-ctl autologin on|off`
+  # and native /etc/kcpassword; strictly once per cold boot so power-button lockscreen still triggers).
+  # Set to autologin=0 (or remove) to force cold-boot PIN/Pattern lockscreen.
+  "autologin=1",
+]
+
+[payload.adt]
+# Mac17,11 (K114cAP) chip ID from profiles/os/macos-27.3-26C5035r.
+chip_id = "6050"
+# 6 GiB fallback; DarwinDynamicHighWindowSize expands to the full high-DDR bank (~9.8 GiB)
+# and records every firmware hole in darwinboot-memory-excluded.
+owned_memory_size = "0x180000000"
+owned_memory_excluded_ranges = 256
+loader_inputs = true
+owned_memory_outside_ranges = 64
+# Everything below 4 GiB that is not ordinary memory for stock Android either: the enabled regions of its device tree at a fixed address, and
+# the gaps of its /memory. The boot loader's memory map is not enough: GBL 6.3.226 calls the hypervisor's memory and more
+# free, and leaves it to Linux to spare the "no-map" regions. XNU has no such step. Not in here: trust_ui_vm and oem_vm (0xf3800000 to
+# 0xfc800000), "reusable" memory until such a guest is started, which macOS never does. Compared by tests/test_firmware_memory.py.
+owned_memory_outside_reserved = [
+  "0x80000000:0x02800000",  # hypervisor (14 MiB), CPUCP, AOP, TME, SMEM, logs and dumps, TZ statistics (40 MiB with 3.4 MiB of ordinary memory between them)
+  "0x99500000:0x00a00000",  # q6_mpss_dtb, IPA, GPU microcode (no-map), up to wpss_region
+  "0x99f00000:0x01900000",  # wpss_region (25 MiB, no-map)
+  "0x9b800000:0x01000000",  # camera_region + camera_2_region (16 MiB, no-map)
+  "0x9c800000:0x00800000",  # video_region (8 MiB, VPU PAS 9 carveout, no-map)
+  "0x9d000000:0x02080000",  # cvp_region + cdsp_region + q6_cdsp_dtb (32.5 MiB, no-map)
+  "0x9f080000:0x04b80000",  # q6_adsp_dtb + adspslpi_region (75.5 MiB, no-map)
+  "0xa4080000:0x00380000",  # dcp_dtb + dcp_region (3.5 MiB, no-map)
+  "0xa4400000:0x00640000",  # soccp + soccp_dtb (6.25 MiB, no-map)
+  "0xa7f00000:0x00008000",  # device_info_mem (32 KiB)
+  "0xb8000000:0x001c0000",  # xbl_ramdump_region (1.75 MiB, no-map)
+  "0xd4800000:0x00900000",  # UEFI DXE/UFS (8 MiB) + hwfence-shmem (0xd4e23000..0xd5100000, no-map)
+  "0xd63d0000:0x00a30000",  # hypervisor_extended_heap_region (8 MiB, no-map), up to wlan_msa_region
+  "0xd6e00000:0x00c00000",  # wlan_msa_region (12 MiB, no-map)
+  "0xd7a00000:0x0a150000",  # global_sync_region + TrustZone up to 0xe1b50000 (161 MiB with 4 MiB of ordinary memory at 0xd7c00000)
+  "0xc4000000:0x00800000",  # adsp_rpc_remote_heap (8 MiB, 4 MiB-aligned, no-map for AudioPD FastRPC; inside UEFI efi[13] type=7)
+  "0xfc800000:0x02b00000",  # cont_splash_region (43 MiB)
+  "0xff800000:0x00800000",  # llcc_lpi_region (6 MiB, ADSP LPI, no-map) + ncc_sam_region (2 MiB, no-map)
+]
+packed_data_ramdisk = true
+# Persistent UFS Data store (data-persist=2): omit /chosen/ephemeral-storage so
+# os_variant_uses_ephemeral_storage() returns false and usermanagerd initializes
+# _gPersonaManager instead of aborting 5x (20.1s stall) on cold-boot PersonaLogin.
+persistent_data = true
+psci_method = "smc"
+unique_chip_id = "required"
+
+[adt.chosen.u32]
+# SM8845P has no Apple CTRR; ml_unsafe_kernel_text_init() requires this u32 in /chosen.
+kernel-ctrr-to-be-enabled = 0
+
+[adt.chosen.string]
+# SPPlatformReporter reads both as NUL-terminated C strings, trims whitespace and strips a known
+# boot-loader prefix (iBoot-) when present; unprefixed values are shown verbatim as
+# "System Firmware Version" / "OS Loader Version". Keep each under 32 bytes for XNU's panic header.
+"system-firmware-version" = "OPD2515_16.0.8.310(CN01)"
+"firmware-version" = "DarwinBoot-OPD2515"
+# SPMemoryReporter decodes /chosen dram strings via -[NSString initWithData:encoding:].
+# No DRAM vendor is visible in capture/getprop.txt or sysfs-hw.txt, so dram-vendor stays unset.
+"dram-type" = "LPDDR5X"
+
+[adt.chosen.bytes]
+# 80 x 24-byte slots filled by DarwinBoot with the live UEFI memory map (>=0x80000000).
+opd2515-efi-map = "000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000"
+
+[adt.product.string]
+# Device identity displayed in macOS About This Mac, System Settings -> General -> About,
+# system_profiler SPHardwareDataType (MobileGestalt marketing-name / marketing-soc-name ->
+# AppleSystemInfo), and `sysctl machdep.cpu.brand_string` (XNU bsd/dev/arm64/sysctl.c).
+# Keep root `model` ("Mac17,11"), `target-type`, `unique-model`, and `chip_id` untouched so
+# Apple platform services (AirDrop/Continuity/SkyLight/lockdownd) continue matching Mac17,11.
+"product-name" = "OPPO Pad Mini (8.8-inch, 2026)"
+"product-description" = "OPPO Pad Mini"
+"product-soc-name" = "Qualcomm Snapdragon 8 Gen 5"
+# Override macos-27.3 profile's Rec2020 gamut so WindowServer presents 8-bit BGRA
+# instead of 10-bit 2-plane 'b3a8' (RGB10A8_2P_XR10, unsupported by metal2vulkan / GOP scanout).
+"artwork-display-gamut" = "sRGB"
+
+[adt.product.u32]
+# OPD2515's BOE XN254 panel has 4 symmetric physical rounded corners (117 px / 8.64 mm radius)
+# and no camera notch/island avoidance requirement.
+# CoreUI CUICreateDisplayShapeAndComputeCornerRadius reads ArtworkDeviceSubType -> "Eraserhead_1986"
+# (4 symmetric rounded corners); paired with the CoreUI part=9 suppression and SkyLight 2.25x
+# geometric-mean radius fixups above, SLCADisplay keeps full-frame 1680x2520 / 2520x1680 direct
+# scanout (zero safe_aperture_rect letterboxing or 1.047x touch scaling) while reporting OPD2515's
+# true 117 px corner radius identically across all 4 rotations and HiDPI scales.
+"artwork-device-subtype" = 1986
+"partially-occluded-display" = 0
+"has-round-cornered-mac-display" = 1
+"builtin-battery" = 1
+
+[adt.root.string]
+# Retail model number only; root model/target-type/manufacturer stay on the Mac17,11 profile values.
+# region-info is deliberately left unset so no regional compliance policy is triggered.
+"model-number" = "OPD2515"
+
+[adt.defaults.u32]
+# No Apple PMGR / SEP on SM8845P; required so AMFI does not panic waiting for PMGR.
+vmm-present = 1
+"sleep-disabled" = 1
+# Raise desiredvnodes from xsmall 1024 to 32768 so macOS desktop does not suffer vnode jetsam.
+"kern.maxvnodes" = 32768
+
+[package]
+unixnu = "../../work/UniXNU"
+
+[package.defconfig]
+"macos-27.3-26C5035r" = "opd2515_macos_defconfig"

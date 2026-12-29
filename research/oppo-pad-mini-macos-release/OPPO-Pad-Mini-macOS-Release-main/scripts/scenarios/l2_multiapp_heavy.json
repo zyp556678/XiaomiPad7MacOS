@@ -1,0 +1,115 @@
+{
+  "name": "l2_multiapp_heavy",
+  "description": "L2 concurrent multi-app heavy workload (RAM pressure + CPU pulse + UFS I/O bursts + local heavy Safari/Notes/Terminal switching & 120Hz inertia scrolling)",
+  "profile": "interactive_perf",
+  "power_source": "battery",
+  "lightweight": true,
+  "thermal_gate": {
+    "shell_max_c": 34.0,
+    "die_max_c": 55.0,
+    "timeout_s": 180
+  },
+  "vars": {
+    "mem_mb": "4096",
+    "cpu_workers": "3",
+    "loop_s": "180"
+  },
+  "fixtures": ["scroll_feed.html", "glass_dashboard.html", "multitab_worker.html"],
+  "background_workloads": [
+    {
+      "type": "mem_hog",
+      "name": "multiapp_ram_footprint",
+      "mb": "{{mem_mb}}",
+      "touch_interval_s": 5
+    },
+    {
+      "type": "cpu_pulse",
+      "name": "bg_compute_pulse",
+      "workers": "{{cpu_workers}}",
+      "duty_pct": 65,
+      "period_ms": 200
+    },
+    {
+      "type": "io_burst",
+      "name": "bg_ufs_io",
+      "mb": 32,
+      "interval_s": 10
+    }
+  ],
+  "slo": {
+    "min_active_fps": 48.0,
+    "max_p99_ms": 25.0,
+    "max_jank33_pct": 3.5,
+    "max_switch_p95_ms": 1200.0,
+    "min_perf_mhz_mean": 1700.0,
+    "max_swapins_per_s": 60.0,
+    "max_ui_hangs": 0
+  },
+  "phases": [
+    {
+      "name": "warm_apps",
+      "type": "open_fixture",
+      "fixture": "multitab_worker.html",
+      "query": "mem_mb=96&work_ms=6&interval_ms=50",
+      "app": "Safari",
+      "clean_safari_state": true,
+      "post_wait_s": 3
+    },
+    {
+      "name": "open_scroll_tab",
+      "type": "open_fixture",
+      "fixture": "scroll_feed.html",
+      "query": "cards=1100&js_ms=1.5",
+      "app": "Safari",
+      "clean_safari_state": false,
+      "post_wait_s": 3
+    },
+    {
+      "name": "open_notes",
+      "type": "launch_app",
+      "app": "Notes",
+      "bundle_id": "com.apple.Notes",
+      "post_wait_s": 3
+    },
+    {
+      "name": "open_terminal",
+      "type": "launch_app",
+      "app": "Terminal",
+      "bundle_id": "com.apple.Terminal",
+      "post_wait_s": 3
+    },
+    {
+      "name": "multiapp_concurrent_loop",
+      "type": "interactive_loop",
+      "target_hz": 60,
+      "duration_s": "{{loop_s}}",
+      "fb_perf": true,
+      "sys_trace_ms": 200,
+      "hang_check": true,
+      "hang_check_apps": ["Safari"],
+      "switch_apps": [
+        {"app": "Safari", "bundle_id": "com.apple.Safari"},
+        {"app": "Notes", "bundle_id": "com.apple.Notes"},
+        {"app": "Terminal", "bundle_id": "com.apple.Terminal"}
+      ],
+      "actions": [
+        {"op": "swipe", "direction": "up", "distance": 0.45, "ms": 210},
+        {"op": "sleep", "ms": 1100},
+        {"op": "swipe", "direction": "up", "distance": 0.45, "ms": 210},
+        {"op": "sleep", "ms": 1100},
+        {"op": "swipe", "direction": "down", "distance": 0.45, "ms": 210},
+        {"op": "sleep", "ms": 900}
+      ]
+    },
+    {
+      "name": "post_stress_cooldown",
+      "type": "cooldown",
+      "duration_s": 20
+    }
+  ],
+  "teardown": [
+    {"type": "quit_app", "app": "Safari"},
+    {"type": "quit_app", "app": "Notes"},
+    {"type": "quit_app", "app": "Terminal"}
+  ]
+}

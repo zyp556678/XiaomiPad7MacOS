@@ -1,0 +1,109 @@
+# Phase 2 M3-1 (rev2): Hardware-UI-Gated Dynamic Prime UI Guard.
+#
+# E3 RCA (out/rca-freq/m3_e2_rca_report.md + m3-abba-uiguard-s1) proved:
+# 1. Under 6-8 background DF CPU burners (score <= 2, ~100% CPU), 0033 E->P weighted_spill and
+#    0060 DF->Prime promotion flood the 2 Prime cores (cpu6..7), pulling Prime down to 1607 MHz
+#    and starving WindowServer (79R FIXPRI) / foreground UI.
+# 2. Blocking DF burners off Prime boosts S1 glass_blur +17.8 fps (84.8->102.5 fps, jank12 -63%,
+#    jank16 -48%, Prime +566 MHz), BUT two rev1 flaws were caught on live hardware:
+#    (a) Arming the guard from daemon FIXPRI/FG wakeups stayed perpetually armed at idle and
+#        slowed 8-core headless compute by 29.5% (2.44s -> 3.17s).
+#    (b) Cutoff <= OPD2515_AMP_BUSY_LEAVE (8) accidentally blocked interactive 120 Hz DF renderers
+#        (~58% CPU, score ~5) alongside 100% CPU burners (score 0).
+#
+# Rev2 design (100% lock-free, zero nested pset_lock, hot-toggleable via kern.opd2515_prime_ui_guard):
+# - opd2515_prime_ui_hint is driven lock-free by Opd2515ThermalPower.cpp's 12 ms tick from true
+#   hardware UI activity (continuous DPU frame flips, touch/HID input, or interactive burst), and
+#   stays 0 during headless compute, screen-off, and lit-idle (0.0% 8-core compute regression).
+# - Mode: 0 = disabled, 1 = hardware UI-gated auto, 2 = force-active (debug/test).
+# - Cutoff: score <= OPD2515_AMP_BUSY_ENTER (2, >73% CPU continuous burner), preserving interactive
+#   DF renderers (score > 2), FIXPRI (WindowServer), FG (Safari/Notes), and IN on Prime.
+diff --git a/bsd/kern/kern_sysctl.c b/bsd/kern/kern_sysctl.c
+--- a/bsd/kern/kern_sysctl.c
++++ b/bsd/kern/kern_sysctl.c
+@@ -2872,6 +2872,11 @@ SYSCTL_PROC(_kern, OID_AUTO, sched_update_recommended_cores,
+ extern unsigned int opd2515_amp_busy, opd2515_amp_busy_moves;
+ SYSCTL_UINT(_kern, OID_AUTO, opd2515_amp_busy, CTLFLAG_RW | CTLFLAG_KERN | CTLFLAG_LOCKED, &opd2515_amp_busy, 0, "");
+ SYSCTL_UINT(_kern, OID_AUTO, opd2515_amp_busy_moves, CTLFLAG_RD | CTLFLAG_KERN | CTLFLAG_LOCKED, &opd2515_amp_busy_moves, 0, "");
++/* M3-1: 0=off, 1=UI-gated (driven by opd2515_prime_ui_hint), 2=force; blocks pure DF burners from Prime */
++extern unsigned int opd2515_prime_ui_guard, opd2515_prime_ui_hint, opd2515_prime_ui_blocks;
++SYSCTL_UINT(_kern, OID_AUTO, opd2515_prime_ui_guard, CTLFLAG_RW | CTLFLAG_KERN | CTLFLAG_LOCKED, &opd2515_prime_ui_guard, 0, "");
++SYSCTL_UINT(_kern, OID_AUTO, opd2515_prime_ui_hint, CTLFLAG_RD | CTLFLAG_KERN | CTLFLAG_LOCKED, &opd2515_prime_ui_hint, 0, "");
++SYSCTL_UINT(_kern, OID_AUTO, opd2515_prime_ui_blocks, CTLFLAG_RD | CTLFLAG_KERN | CTLFLAG_LOCKED, &opd2515_prime_ui_blocks, 0, "");
+ 
+ extern uint64_t sysctl_sched_recommended_cores;
+ SYSCTL_QUAD(_kern, OID_AUTO, sched_recommended_cores,
+diff --git a/osfmk/kern/sched_clutch.c b/osfmk/kern/sched_clutch.c
+--- a/osfmk/kern/sched_clutch.c
++++ b/osfmk/kern/sched_clutch.c
+@@ -1482,6 +1482,25 @@ unsigned int opd2515_amp_busy = 1;
+ unsigned int opd2515_amp_busy_moves = 0;
+ #define OPD2515_AMP_BUSY_ENTER 2   /* interactivity score, 0..16: runs more than 2.7 times as long as it waits */
+ #define OPD2515_AMP_BUSY_LEAVE 8   /* waits as long as it runs */
++static uint8_t sched_clutch_interactivity_from_cpu_data(sched_clutch_bucket_group_t clutch_bucket_group);
++unsigned int opd2515_prime_ui_guard = 0;
++unsigned int opd2515_prime_ui_hint = 0;
++unsigned int opd2515_prime_ui_blocks = 0;
++
++static inline bool
++opd2515_prime_ui_active(void)
++{
++	const unsigned int mode = os_atomic_load(&opd2515_prime_ui_guard, relaxed);
++	if (mode == 0 ||
++	    opd2515_p_pset_id == PSET_ID_INVALID ||
++	    !os_atomic_load(&opd2515_amp_ready, acquire)) {
++		return false;
++	}
++	if (mode >= 2) {
++		return true;
++	}
++	return os_atomic_load(&opd2515_prime_ui_hint, relaxed) != 0;
++}
+ 
+ static pset_id_t
+ sched_edge_clutch_bucket_group_preferred_pset(sched_clutch_bucket_group_t clutch_bucket_group)
+@@ -1500,7 +1518,11 @@ sched_edge_clutch_bucket_group_preferred_pset(sched_clutch_bucket_group_t clutch
+ 		if (bucket == TH_BUCKET_SHARE_DF && tg_id > 1 && opd2515_amp_busy != 0 &&
+ 		    opd2515_p_pset_id != PSET_ID_INVALID &&
+ 		    os_atomic_load(&clutch_bucket_group->scbg_preferred_pset, relaxed) == opd2515_p_pset_id) {
+-			return opd2515_p_pset_id;
++			if (!opd2515_prime_ui_active() ||
++			    sched_clutch_interactivity_from_cpu_data(clutch_bucket_group) > OPD2515_AMP_BUSY_ENTER) {
++				return opd2515_p_pset_id;
++			}
++			os_atomic_inc(&opd2515_prime_ui_blocks, relaxed);
+ 		}
+ 		if (bucket >= TH_BUCKET_SHARE_DF || tg_id == 1 ||
+ 		    (bucket == TH_BUCKET_FIXPRI && tg_id == 0)) {
+@@ -4950,6 +4972,15 @@ sched_edge_pset_steal_thread(
+ 			struct priority_queue_sched_max *steal_queue = &steal_silo->sess_steal_queues[bucket];
+ 			sched_clutch_bucket_t clutch_bucket = priority_queue_max(steal_queue, struct sched_clutch_bucket, scb_stealqlink);
+ 			thread_t thread = priority_queue_max(&clutch_bucket->scb_thread_runq, struct thread, th_clutch_runq_link);
++			if (bucket == TH_BUCKET_SHARE_DF &&
++			    idle_pset->pset_id == opd2515_p_pset_id && silo_id != opd2515_p_pset_id &&
++			    get_threadtask(thread) != kernel_task && opd2515_prime_ui_active()) {
++				sched_clutch_bucket_group_t grp = &sched_clutch_for_thread(thread)->sc_clutch_groups[TH_BUCKET_SHARE_DF];
++				if (sched_clutch_interactivity_from_cpu_data(grp) <= OPD2515_AMP_BUSY_ENTER) {
++					os_atomic_inc(&opd2515_prime_ui_blocks, relaxed);
++					continue;
++				}
++			}
+ 			/* Bias ties in favor of psets earlier in the search order */
+ 			if ((highest_pri_thread == THREAD_NULL) || (thread->sched_pri > highest_pri_thread->sched_pri)) {
+ 				highest_pri_thread = thread;
+@@ -5982,6 +6013,15 @@ sched_edge_migration_check(pset_id_t pset_id, processor_set_t preferred_pset,
+ 	if (edge.sce_migration_allowed == false) {
+ 		return false;
+ 	}
++	if (thread->th_sched_bucket == TH_BUCKET_SHARE_DF &&
++	    pset_id == opd2515_p_pset_id && preferred_pset_id != opd2515_p_pset_id &&
++	    get_threadtask(thread) != kernel_task && opd2515_prime_ui_active()) {
++		sched_clutch_bucket_group_t grp = &sched_clutch_for_thread(thread)->sc_clutch_groups[TH_BUCKET_SHARE_DF];
++		if (sched_clutch_interactivity_from_cpu_data(grp) <= OPD2515_AMP_BUSY_ENTER) {
++			os_atomic_inc(&opd2515_prime_ui_blocks, relaxed);
++			return false;
++		}
++	}
+ 	uint32_t dst_load = shared_rsrc_thread ? (uint32_t)sched_edge_pset_cluster_shared_rsrc_load(dst_pset, shared_rsrc_type) : sched_edge_pset_load_metric(dst_pset, thread->th_sched_bucket);
+ 	if (dst_load == 0
+ #if CONFIG_SCHED_PERF_ISLANDS

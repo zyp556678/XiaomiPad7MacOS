@@ -1,0 +1,35 @@
+name: macOS runner check
+
+on:
+  push:
+  workflow_dispatch:
+
+jobs:
+  macos:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Report macOS runner
+        run: |
+          echo "=== sw_vers ==="
+          sw_vers
+          echo "=== uname ==="
+          uname -a
+          echo "=== disk ==="
+          df -h /
+          echo "=== tools ==="
+          for t in hdiutil ditto diskutil xcrun clang git make python3 brew aea; do
+            if command -v "$t" >/dev/null 2>&1; then
+              printf "%s: %s\n" "$t" "$(command -v "$t")"
+            else
+              echo "$t: MISSING"
+            fi
+          done
+          echo "=== hdiutil ==="
+          hdiutil help 2>&1 | head -5 || true
+          echo "=== homebrew ==="
+          brew --version 2>&1 | head -2 || true
+          echo "=== python ==="
+          python3 --version
+          echo "=== hardware ==="
+          sysctl -n hw.memsize hw.ncpu 2>/dev/null || true

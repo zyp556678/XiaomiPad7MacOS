@@ -1,0 +1,438 @@
+name: PR Policy & Template Check
+
+# Security design (CRITICAL):
+# - Uses `pull_request_target` ONLY so first-time external contributors receive
+#   immediate template/policy feedback (and `edited` re-checks) without waiting
+#   for maintainer CI approval.
+# - NEVER checks out PR head code (`pull_request.head`). Only checks out the
+#   trusted base branch (`main`) and runs base-branch `scripts/check_pr_policy.py`
+#   on static JSON metadata fetched via the GitHub API.
+# - NEVER interpolates `pull_request.title` or `pull_request.body` into a shell
+#   command; passes data strictly via JSON files and `execFileSync`.
+# - Publishes a commit status (`PR Policy Check`) on `pull_request.head.sha` so
+#   it works reliably as a Branch Protection required check across fork PRs and
+#   PR body edits.
+
+on:
+  pull_request_target:
+    branches: [main]
+    types: [opened, edited, synchronize, reopened, labeled, unlabeled, ready_for_review]
+
+permissions:
+  contents: read
+  issues: write
+  pull-requests: write
+  statuses: write
+
+jobs:
+  policy:
+    name: PR Policy Triage
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    concurrency:
+      group: pr-policy-${{ github.event.pull_request.number }}
+      cancel-in-progress: true
+    steps:
+      - name: Checkout trusted base branch only (NEVER PR head)
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.base.ref }}
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Evaluate PR policy, update status check, label, and idempotent comment
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const fs = require('fs');
+            const { execFileSync } = require('child_process');
+
+            const prNum = context.payload.pull_request.number;
+            const owner = context.repo.owner;
+            const repo = context.repo.repo;
+
+            // Fetch fresh PR metadata and full changed file list via GitHub API
+            const { data: pr } = await github.rest.pulls.get({
+              owner,
+              repo,
+              pull_number: prNum,
+            });
+            const files = await github.paginate(github.rest.pulls.listFiles, {
+              owner,
+              repo,
+              pull_number: prNum,
+              per_page: 100,
+            });
+
+            fs.writeFileSync('/tmp/pr_meta.json', JSON.stringify({
+              number: pr.number,
+              title: pr.title || '',
+              body: pr.body || '',
+              draft: Boolean(pr.draft),
+              labels: (pr.labels || []).map((l) => l.name),
+              assignees: (pr.assignees || []).map((a) => a.login),
+            }), 'utf8');
+            fs.writeFileSync('/tmp/pr_files.json', JSON.stringify(
+              files.map((f) => ({ filename: f.filename, status: f.status }))
+            ), 'utf8');
+
+            // Run trusted base-branch policy checker without shell interpolation
+            let rc = 0;
+            try {
+              execFileSync(
+                'python3',
+                [
+                  'scripts/check_pr_policy.py',
+                  '--meta', '/tmp/pr_meta.json',
+                  '--files', '/tmp/pr_files.json',
+                  '--repo', '.',
+                  '--json-out', '/tmp/pr_policy_result.json',
+                  '--comment-out', '/tmp/pr_policy_comment.md',
+                ],
+                { stdio: 'inherit' }
+              );
+            } catch (err) {
+              if (typeof err.status === 'number' && err.status === 1) {
+                rc = 1;
+              } else {
+                // Unexpected script error -> report error status and fail job
+                await github.rest.repos.createCommitStatus({
+                  owner,
+                  repo,
+                  sha: pr.head.sha,
+                  state: 'error',
+                  context: 'PR Policy Check',
+                  description: 'Internal error running check_pr_policy.py',
+                });
+                throw err;
+              }
+            }
+
+            const result = JSON.parse(fs.readFileSync('/tmp/pr_policy_result.json', 'utf8'));
+            const commentBody = fs.readFileSync('/tmp/pr_policy_comment.md', 'utf8');
+            const summaryPath = process.env.GITHUB_STEP_SUMMARY;
+            if (summaryPath) {
+              fs.appendFileSync(summaryPath, commentBody, 'utf8');
+            }
+
+            // 1. Publish Commit Status on PR head SHA (used by Branch Protection)
+            const runUrl = `${context.serverUrl}/${owner}/${repo}/actions/runs/${context.runId}`;
+            let statusState = result.ok ? 'success' : 'failure';
+            let statusDesc = result.ok
+              ? (result.exempted
+                  ? 'Exempted via policy:exempt label'
+                  : (result.warnings.length > 0
+                      ? `Passed with ${result.warnings.length} warning(s)`
+                      : 'PR template, AI disclosure & conditional gates passed'))
+              : `${result.errors.length} policy violation(s) — see PR comment`;
+            if (statusDesc.length > 135) {
+              statusDesc = statusDesc.slice(0, 132) + '...';
+            }
+            await github.rest.repos.createCommitStatus({
+              owner,
+              repo,
+              sha: pr.head.sha,
+              state: statusState,
+              context: 'PR Policy Check',
+              description: statusDesc,
+              target_url: runUrl,
+            });
+
+            // 2. Sync `needs-compliance` label
+            const COMPLIANCE_LABEL = 'needs-compliance';
+            const existingLabels = new Set((pr.labels || []).map((l) => l.name));
+            if (!result.ok && !existingLabels.has(COMPLIANCE_LABEL)) {
+              try {
+                await github.rest.issues.getLabel({ owner, repo, name: COMPLIANCE_LABEL });
+              } catch (err) {
+                if (err.status === 404) {
+                  try {
+                    await github.rest.issues.createLabel({
+                      owner,
+                      repo,
+                      name: COMPLIANCE_LABEL,
+                      color: 'd93f0b',
+                      description: 'PR is missing mandatory template/AI/gate disclosures',
+                    });
+                  } catch (_) {}
+                }
+              }
+              try {
+                await github.rest.issues.addLabels({
+                  owner,
+                  repo,
+                  issue_number: prNum,
+                  labels: [COMPLIANCE_LABEL],
+                });
+              } catch (_) {}
+            } else if (result.ok && existingLabels.has(COMPLIANCE_LABEL)) {
+              try {
+                await github.rest.issues.removeLabel({
+                  owner,
+                  repo,
+                  issue_number: prNum,
+                  name: COMPLIANCE_LABEL,
+                });
+              } catch (_) {}
+            }
+
+            // 3. Upsert ONE idempotent PR comment (create only on errors/warnings, update existing on pass)
+            const MARKER = '<!-- opd2515-pr-policy -->';
+            const comments = await github.paginate(github.rest.issues.listComments, {
+              owner,
+              repo,
+              issue_number: prNum,
+              per_page: 100,
+            });
+            const existing = comments.find((c) => (c.body || '').includes(MARKER));
+            if (!result.ok || result.warnings.length > 0) {
+              if (existing) {
+                if (existing.body !== commentBody) {
+                  await github.rest.issues.updateComment({
+                    owner,
+                    repo,
+                    comment_id: existing.id,
+                    body: commentBody,
+                  });
+                }
+              } else {
+                await github.rest.issues.createComment({
+                  owner,
+                  repo,
+                  issue_number: prNum,
+                  body: commentBody,
+                });
+              }
+            } else if (existing && existing.body !== commentBody) {
+              // Previously flagged, now cleanly resolved -> update existing comment to PASS
+              await github.rest.issues.updateComment({
+                owner,
+                repo,
+                comment_id: existing.id,
+                body: commentBody,
+              });
+            }
+
+            // 4. Auto-assign domain owners (sleep/wake/CPU-GPU scheduling/GPU driver -> Songyt1110; Apple ecosystem -> GuangYiDing)
+            try {
+              const eventAction = context.payload.action || 'opened';
+              execFileSync(
+                'python3',
+                [
+                  'scripts/auto_assign.py',
+                  '--kind', 'pr',
+                  '--meta', '/tmp/pr_meta.json',
+                  '--files', '/tmp/pr_files.json',
+                  '--event-action', eventAction,
+                  '--json-out', '/tmp/pr_assign.json',
+                ],
+                { stdio: 'inherit' }
+              );
+              const assignResult = JSON.parse(fs.readFileSync('/tmp/pr_assign.json', 'utf8'));
+              if (assignResult.should_assign && assignResult.assignees_to_add.length > 0) {
+                try {
+                  const { data: updated } = await github.rest.issues.addAssignees({
+                    owner,
+                    repo,
+                    issue_number: prNum,
+                    assignees: assignResult.assignees_to_add,
+                  });
+                  const assignedNow = new Set((updated.assignees || []).map((a) => a.login.toLowerCase()));
+                  for (const target of assignResult.assignees_to_add) {
+                    if (!assignedNow.has(target.toLowerCase())) {
+                      core.warning(`Auto-assign skipped for @${target} (ensure collaborator invitation is accepted).`);
+                    }
+                  }
+                } catch (err) {
+                  core.warning(`Auto-assign API call failed (non-fatal): ${err.message}`);
+                }
+              }
+              if (summaryPath && assignResult.matched_rules.length > 0) {
+                const lines = ['\n### Auto-Assign Routing', ...assignResult.matched_rules.map(
+                  (r) => `- \`@${r.assignee}\` (${r.domain}): ${r.reasons.join(', ')}`
+                ), ''];
+                fs.appendFileSync(summaryPath, lines.join('\n'), 'utf8');
+              }
+              core.info(`PR #${prNum} auto-assign result: ${JSON.stringify(assignResult)}`);
+            } catch (err) {
+              core.warning(`Auto-assign evaluation failed (non-fatal): ${err.message}`);
+            }
+
+            core.info(`PR #${prNum} policy evaluation finished: ok=${result.ok} errors=${result.errors.length} warnings=${result.warnings.length} rc=${rc}`);
+
+  overlap:
+    name: PR File-Overlap Check (Advisory)
+    if: >-
+      ${{
+        github.event.pull_request.state == 'open' &&
+        (
+          github.event.action == 'opened' ||
+          github.event.action == 'synchronize' ||
+          github.event.action == 'reopened' ||
+          github.event.action == 'ready_for_review'
+        )
+      }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      issues: write
+      pull-requests: read
+    concurrency:
+      group: pr-overlap-${{ github.event.pull_request.number }}
+      cancel-in-progress: true
+    steps:
+      - name: Checkout trusted base branch only (NEVER PR head)
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.base.ref }}
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Check cross-developer Open/Draft PR file overlaps
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const fs = require('fs');
+            const { execFileSync } = require('child_process');
+
+            const prNum = context.payload.pull_request.number;
+            const owner = context.repo.owner;
+            const repo = context.repo.repo;
+
+            try {
+              const { data: pr } = await github.rest.pulls.get({
+                owner,
+                repo,
+                pull_number: prNum,
+              });
+              if (pr.state !== 'open') {
+                return;
+              }
+              const files = await github.paginate(github.rest.pulls.listFiles, {
+                owner,
+                repo,
+                pull_number: prNum,
+                per_page: 100,
+              });
+              const comments = await github.paginate(github.rest.issues.listComments, {
+                owner,
+                repo,
+                issue_number: prNum,
+                per_page: 100,
+              });
+
+              const collectPaths = (list) => {
+                const paths = [];
+                for (const f of list || []) {
+                  if (f && f.filename) paths.push(f.filename);
+                  if (f && f.previous_filename) paths.push(f.previous_filename);
+                }
+                return paths;
+              };
+
+              const curAuthor = ((pr.user && pr.user.login) || '').toLowerCase();
+              const openPrs = await github.paginate(github.rest.pulls.list, {
+                owner,
+                repo,
+                state: 'open',
+                sort: 'updated',
+                direction: 'desc',
+                per_page: 100,
+              });
+              const seenPrNums = new Set();
+              const allCandidates = openPrs.filter((p) => {
+                if (p.number === prNum || seenPrNums.has(p.number)) return false;
+                const otherAuthor = ((p.user && p.user.login) || '').toLowerCase();
+                if (curAuthor && otherAuthor === curAuthor) return false;
+                seenPrNums.add(p.number);
+                return true;
+              });
+              const candidateOthers = allCandidates.slice(0, 40);
+              let skippedOthers = Math.max(0, allCandidates.length - candidateOthers.length);
+
+              const othersWithFiles = [];
+              for (const other of candidateOthers) {
+                try {
+                  const otherFiles = await github.paginate(github.rest.pulls.listFiles, {
+                    owner,
+                    repo,
+                    pull_number: other.number,
+                    per_page: 100,
+                  });
+                  othersWithFiles.push({
+                    number: other.number,
+                    author: (other.user && other.user.login) || '',
+                    title: other.title || '',
+                    draft: Boolean(other.draft),
+                    html_url: other.html_url || '',
+                    files: collectPaths(otherFiles),
+                  });
+                } catch (err) {
+                  skippedOthers += 1;
+                  core.warning(`Skipping overlap file fetch for PR #${other.number}: ${err.message}`);
+                }
+              }
+
+              fs.writeFileSync('/tmp/overlap_current.json', JSON.stringify({
+                number: pr.number,
+                author: (pr.user && pr.user.login) || '',
+                title: pr.title || '',
+                draft: Boolean(pr.draft),
+                files: collectPaths(files),
+              }), 'utf8');
+              fs.writeFileSync('/tmp/overlap_others.json', JSON.stringify(othersWithFiles), 'utf8');
+
+              execFileSync(
+                'python3',
+                [
+                  'scripts/collab_guard.py',
+                  'check-overlap',
+                  '--current-pr', '/tmp/overlap_current.json',
+                  '--other-prs', '/tmp/overlap_others.json',
+                  '--json-out', '/tmp/overlap_result.json',
+                  '--comment-out', '/tmp/overlap_comment.md',
+                ],
+                { stdio: 'inherit' }
+              );
+
+              const overlapResult = JSON.parse(fs.readFileSync('/tmp/overlap_result.json', 'utf8'));
+              const overlapBody = fs.readFileSync('/tmp/overlap_comment.md', 'utf8');
+              const OVERLAP_MARKER = '<!-- opd2515-pr-overlap -->';
+              const existingOverlap = comments.find(
+                (c) => ((c.user && c.user.login) || '').toLowerCase() === 'github-actions[bot]'
+                  && (c.body || '').includes(OVERLAP_MARKER)
+              );
+
+              if (overlapResult.has_overlap) {
+                if (existingOverlap) {
+                  if (existingOverlap.body !== overlapBody) {
+                    await github.rest.issues.updateComment({
+                      owner,
+                      repo,
+                      comment_id: existingOverlap.id,
+                      body: overlapBody,
+                    });
+                  }
+                } else {
+                  await github.rest.issues.createComment({
+                    owner,
+                    repo,
+                    issue_number: prNum,
+                    body: overlapBody,
+                  });
+                }
+              } else if (existingOverlap && skippedOthers === 0 && existingOverlap.body !== overlapBody) {
+                await github.rest.issues.updateComment({
+                  owner,
+                  repo,
+                  comment_id: existingOverlap.id,
+                  body: overlapBody,
+                });
+              } else if (existingOverlap && skippedOthers > 0) {
+                core.warning(`Keeping existing overlap warning on PR #${prNum} because ${skippedOthers} open PR(s) were skipped or truncated.`);
+              }
+              core.info(`PR #${prNum} overlap check: has_overlap=${overlapResult.has_overlap} count=${overlapResult.overlap_count} skipped=${skippedOthers}`);
+            } catch (err) {
+              core.warning(`PR overlap check failed (non-fatal): ${err.message}`);
+            }

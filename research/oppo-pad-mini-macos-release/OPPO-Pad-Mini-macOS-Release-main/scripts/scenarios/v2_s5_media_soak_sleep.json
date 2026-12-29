@@ -1,0 +1,107 @@
+{
+  "name": "v2_s5_media_soak_sleep",
+  "description": "V2 S5: 4K60 VPU decode + Wi-Fi + scroll + L3 thermal soak (default 15m, overridable via --var soak_duration_s=...) + pm sleep suspend/resume + post-wake 120Hz check",
+  "profile": "soak_stability",
+  "power_source": "battery",
+  "lightweight": true,
+  "soak_slice_s": "{{soak_slice_s}}",
+  "vars": {
+    "media_s": "25",
+    "soak_duration_s": "900",
+    "soak_slice_s": "180",
+    "sleep_s": "6",
+    "wake_check_s": "15"
+  },
+  "fixtures": ["scroll_feed.html", "video_4k60.html"],
+  "background_workloads": [
+    {
+      "type": "cpu_pulse",
+      "name": "s5_cpu_3c",
+      "workers": 3,
+      "duty_pct": 60,
+      "period_ms": 220
+    },
+    {
+      "type": "io_burst",
+      "name": "s5_ufs_24mb",
+      "mb": 24,
+      "interval_s": 18
+    }
+  ],
+  "slo": {
+    "min_active_fps": 48.0,
+    "max_p99_ms": 28.0,
+    "min_perf_mhz_mean": 1600.0,
+    "max_ui_hangs": 0
+  },
+  "phases": [
+    {
+      "name": "s5_vpu_4k60_media_scroll",
+      "type": "media_play",
+      "target_hz": 60,
+      "duration_s": "{{media_s}}",
+      "wifi_ping": true,
+      "fb_perf": true,
+      "sys_trace_ms": 100
+    },
+    {
+      "name": "open_soak_feed",
+      "type": "open_fixture",
+      "fixture": "scroll_feed.html",
+      "query": "cards=1000&js_ms=1.2",
+      "app": "Safari",
+      "clean_safari_state": true,
+      "post_wait_s": 3
+    },
+    {
+      "name": "s5_l3_soak_multiapp",
+      "type": "soak_loop",
+      "target_hz": 60,
+      "duration_s": "{{soak_duration_s}}",
+      "slice_s": "{{soak_slice_s}}",
+      "fb_perf": true,
+      "hang_check": true,
+      "hang_check_apps": ["Safari"],
+      "switch_apps": [
+        {"app": "Safari", "bundle_id": "com.apple.Safari"},
+        {"app": "Notes", "bundle_id": "com.apple.Notes"},
+        {"app": "Terminal", "bundle_id": "com.apple.Terminal"}
+      ],
+      "actions": [
+        {"op": "swipe", "direction": "up", "distance": 0.45, "ms": 220},
+        {"op": "sleep", "ms": 1200},
+        {"op": "swipe", "direction": "down", "distance": 0.45, "ms": 220},
+        {"op": "sleep", "ms": 1200}
+      ]
+    },
+    {
+      "name": "s5_pm_sleep_resume",
+      "type": "pm_sleep_resume",
+      "sleep_s": "{{sleep_s}}",
+      "slo": {
+        "min_active_fps": null,
+        "max_p99_ms": null,
+        "min_perf_mhz_mean": null
+      }
+    },
+    {
+      "name": "s5_post_wake_native_120hz",
+      "type": "jank_bench",
+      "jb_scenario": "scroll_list",
+      "target_hz": 120,
+      "duration_s": "{{wake_check_s}}",
+      "fb_perf": true,
+      "sys_trace_ms": 100,
+      "slo": {
+        "min_active_fps": 90.0,
+        "min_native_fps": 90.0,
+        "max_p99_ms": 16.0
+      }
+    }
+  ],
+  "teardown": [
+    {"type": "quit_app", "app": "Safari"},
+    {"type": "quit_app", "app": "Notes"},
+    {"type": "quit_app", "app": "Terminal"}
+  ]
+}

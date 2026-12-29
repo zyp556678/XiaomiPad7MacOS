@@ -1,0 +1,61 @@
+{
+  "name": "v2_s3_dual_burn_interactive",
+  "description": "V2 S3: Sustained CPU+GPU dual burn (4-core sustained CPU + heavy Metal shader/glass blur + concurrent HID touch, aligned with Android dual_burn)",
+  "profile": "interactive_perf",
+  "power_source": "battery",
+  "lightweight": true,
+  "thermal_gate": {
+    "shell_max_c": 35.0,
+    "die_max_c": 56.0,
+    "timeout_s": 180
+  },
+  "vars": {
+    "burn_s": "45",
+    "shader_taps": "35"
+  },
+  "background_workloads": [
+    {
+      "type": "cpu_sustain",
+      "name": "bg_sustain_4c",
+      "workers": 4
+    }
+  ],
+  "slo": {
+    "min_active_fps": 60.0,
+    "min_native_fps": 60.0,
+    "max_p99_ms": 25.0,
+    "min_perf_mhz_mean": 1800.0,
+    "max_ui_hangs": 0
+  },
+  "phases": [
+    {
+      "name": "s3_dual_burn_metal_touch",
+      "type": "jank_bench",
+      "jb_scenario": "metal_light",
+      "shader_taps": "{{shader_taps}}",
+      "target_hz": 120,
+      "duration_s": "{{burn_s}}",
+      "fb_perf": true,
+      "sys_trace_ms": 100,
+      "touch_actions": [
+        {"op": "swipe", "direction": "up", "distance": 0.35, "ms": 180},
+        {"op": "sleep", "ms": 800},
+        {"op": "swipe", "direction": "down", "distance": 0.35, "ms": 180},
+        {"op": "sleep", "ms": 800}
+      ]
+    },
+    {
+      "name": "s3_dual_burn_glass_touch",
+      "type": "jank_bench",
+      "jb_scenario": "glass_blur",
+      "target_hz": 120,
+      "duration_s": 25,
+      "fb_perf": true,
+      "sys_trace_ms": 100,
+      "touch_actions": [
+        {"op": "tap", "x": 0.5, "y": 0.5, "norm": true},
+        {"op": "sleep", "ms": 900}
+      ]
+    }
+  ]
+}

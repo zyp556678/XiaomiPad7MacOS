@@ -1,0 +1,91 @@
+{
+  "name": "v2_s4_mem_pressure_ufs",
+  "description": "V2 S4: Real high memory pressure (dynamic 80-88% RAM fill triggering compressor + swapins) + UFS write bursts + foreground 120Hz scroll",
+  "profile": "interactive_perf",
+  "power_source": "battery",
+  "lightweight": true,
+  "thermal_gate": {
+    "shell_max_c": 35.0,
+    "die_max_c": 56.0,
+    "timeout_s": 180
+  },
+  "vars": {
+    "target_used_pct": "84",
+    "io_mb": "64",
+    "io_interval_s": "6",
+    "scroll_s": "25"
+  },
+  "fixtures": ["scroll_feed.html", "multitab_worker.html"],
+  "background_workloads": [
+    {
+      "type": "mem_hog",
+      "name": "bg_ram_84pct",
+      "target_used_pct": "{{target_used_pct}}",
+      "touch_interval_s": 4
+    },
+    {
+      "type": "io_burst",
+      "name": "bg_ufs_64mb",
+      "mb": "{{io_mb}}",
+      "interval_s": "{{io_interval_s}}"
+    },
+    {
+      "type": "cpu_pulse",
+      "name": "bg_cpu_2c",
+      "workers": 2,
+      "duty_pct": 60,
+      "period_ms": 200
+    }
+  ],
+  "slo": {
+    "min_active_fps": 50.0,
+    "max_p99_ms": 25.0,
+    "max_jank33_pct": 4.0,
+    "min_perf_mhz_mean": 1800.0,
+    "max_ui_hangs": 0
+  },
+  "phases": [
+    {
+      "name": "s4_native_120hz_under_mem_ufs",
+      "type": "jank_bench",
+      "jb_scenario": "scroll_list",
+      "target_hz": 120,
+      "duration_s": "{{scroll_s}}",
+      "fb_perf": true,
+      "sys_trace_ms": 100,
+      "slo": {
+        "min_active_fps": 90.0,
+        "min_native_fps": 90.0,
+        "max_p99_ms": 16.0,
+        "max_jank33_pct": 1.0
+      }
+    },
+    {
+      "name": "open_safari_heavy_feed",
+      "type": "open_fixture",
+      "fixture": "scroll_feed.html",
+      "query": "cards=1400&js_ms=1.5",
+      "app": "Safari",
+      "clean_safari_state": true,
+      "post_wait_s": 4
+    },
+    {
+      "name": "s4_safari_scroll_under_mem_ufs",
+      "type": "interactive_loop",
+      "target_hz": 60,
+      "duration_s": "{{scroll_s}}",
+      "fb_perf": true,
+      "sys_trace_ms": 100,
+      "hang_check": true,
+      "actions": [
+        {"op": "swipe", "direction": "up", "distance": 0.48, "ms": 200},
+        {"op": "sleep", "ms": 1000},
+        {"op": "swipe", "direction": "down", "distance": 0.48, "ms": 200},
+        {"op": "sleep", "ms": 1000}
+      ]
+    }
+  ],
+  "teardown": [
+    {"type": "quit_app", "app": "Safari"}
+  ]
+}

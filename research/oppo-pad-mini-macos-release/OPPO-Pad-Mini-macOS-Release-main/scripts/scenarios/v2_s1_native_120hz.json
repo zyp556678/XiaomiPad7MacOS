@@ -1,0 +1,68 @@
+{
+  "name": "v2_s1_native_120hz",
+  "description": "V2 S1: Native 120Hz AppKit/Metal scroll_list + glass_blur under heavy multi-task preemption (6-core CPU pulse + 2-core sustained load)",
+  "profile": "interactive_perf",
+  "power_source": "battery",
+  "lightweight": true,
+  "thermal_gate": {
+    "shell_max_c": 35.0,
+    "die_max_c": 56.0,
+    "timeout_s": 180
+  },
+  "vars": {
+    "scroll_s": "22",
+    "blur_s": "22"
+  },
+  "background_workloads": [
+    {
+      "type": "cpu_pulse",
+      "name": "bg_pulse_6c",
+      "workers": 6,
+      "duty_pct": 75,
+      "period_ms": 180
+    },
+    {
+      "type": "cpu_sustain",
+      "name": "bg_sustain_2c",
+      "workers": 2
+    }
+  ],
+  "slo": {
+    "min_active_fps": 100.0,
+    "min_native_fps": 100.0,
+    "max_p99_ms": 14.0,
+    "max_jank16_pct": 2.5,
+    "min_perf_mhz_mean": 2000.0,
+    "max_ui_hangs": 0
+  },
+  "phases": [
+    {
+      "name": "s1_native_scroll_120hz",
+      "type": "jank_bench",
+      "jb_scenario": "scroll_list",
+      "target_hz": 120,
+      "duration_s": "{{scroll_s}}",
+      "fb_perf": true,
+      "sys_trace_ms": 100,
+      "touch_actions": [
+        {"op": "tap", "x": 0.5, "y": 0.5, "norm": true},
+        {"op": "sleep", "ms": 900}
+      ]
+    },
+    {
+      "name": "s1_native_glass_blur_120hz",
+      "type": "jank_bench",
+      "jb_scenario": "glass_blur",
+      "target_hz": 120,
+      "duration_s": "{{blur_s}}",
+      "fb_perf": true,
+      "sys_trace_ms": 100,
+      "slo": {
+        "min_active_fps": 85.0,
+        "min_native_fps": 85.0,
+        "max_p99_ms": 18.0,
+        "max_jank16_pct": 8.0
+      }
+    }
+  ]
+}

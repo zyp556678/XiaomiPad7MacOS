@@ -1,0 +1,37 @@
+# Decompressed local working images & custom Data seeds
+releases/*.img
+releases/*.raw
+releases/seeds/
+*.dbr
+*.dbr.zst
+esp-stage/
+esp-backup/
+vendor-fw-out/
+.shngroot-cache/
+shngroot-*.img
+shngroot-*.img.partial
+shngroot-*.json
+backup-gpt-orig/
+backup-dualboot/
+*.log
+
+# Local source-build workspace, outputs, private captures & proprietary firmware/Apple inputs
+# (no trailing slash so both directories and local symlinks are ignored)
+/work
+/out
+/inputs
+/capture
+/board/opd2515/.cache
+local.toml
+unixnu.local.toml
+*.dtb
+*.bin
+*.ipsw
+*.dmg
+*.pkg
+*.macho
+
+# OS / editor artifacts
+.DS_Store
+__pycache__/
+*.pyc

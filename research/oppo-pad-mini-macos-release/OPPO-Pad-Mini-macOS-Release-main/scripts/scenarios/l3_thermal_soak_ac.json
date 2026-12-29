@@ -1,0 +1,78 @@
+{
+  "name": "l3_thermal_soak_ac",
+  "description": "L3 plugged-in (USB-PD charging + SoC load thermal stacking) stability & steady-state soak (default 15m, sliced every 3m)",
+  "profile": "soak_stability",
+  "power_source": "ac",
+  "lightweight": true,
+  "soak_slice_s": "{{slice_s}}",
+  "vars": {
+    "duration_s": "900",
+    "slice_s": "180",
+    "mem_mb": "3584",
+    "cpu_workers": "3"
+  },
+  "fixtures": ["scroll_feed.html", "glass_dashboard.html"],
+  "background_workloads": [
+    {
+      "type": "mem_hog",
+      "name": "soak_ram_footprint",
+      "mb": "{{mem_mb}}",
+      "touch_interval_s": 6
+    },
+    {
+      "type": "cpu_pulse",
+      "name": "soak_cpu_pulse",
+      "workers": "{{cpu_workers}}",
+      "duty_pct": 60,
+      "period_ms": 250
+    },
+    {
+      "type": "io_burst",
+      "name": "soak_io_burst",
+      "mb": 24,
+      "interval_s": 15
+    }
+  ],
+  "slo": {
+    "min_active_fps": 45.0,
+    "max_p99_ms": 24.0,
+    "max_jank33_pct": 4.0,
+    "min_perf_mhz_mean": 1500.0,
+    "max_wired_slope_mb_per_min": 8.0,
+    "max_windowserver_slope_mb_per_min": 5.0,
+    "max_perf_degradation_pct": 30.0,
+    "max_ui_hangs": 0
+  },
+  "phases": [
+    {
+      "name": "setup_safari",
+      "type": "open_fixture",
+      "fixture": "scroll_feed.html",
+      "query": "cards=1000&js_ms=1.2",
+      "app": "Safari",
+      "post_wait_s": 4
+    },
+    {
+      "name": "soak_ac_multiapp",
+      "type": "soak_loop",
+      "target_hz": 60,
+      "duration_s": "{{duration_s}}",
+      "slice_s": "{{slice_s}}",
+      "fb_perf": true,
+      "hang_check": true,
+      "hang_check_apps": ["Safari"],
+      "switch_apps": ["Safari", "Notes", "Terminal"],
+      "actions": [
+        {"op": "swipe", "direction": "up", "distance": 0.45, "ms": 220},
+        {"op": "sleep", "ms": 1200},
+        {"op": "swipe", "direction": "down", "distance": 0.45, "ms": 220},
+        {"op": "sleep", "ms": 1200}
+      ]
+    }
+  ],
+  "teardown": [
+    {"type": "quit_app", "app": "Safari"},
+    {"type": "quit_app", "app": "Notes"},
+    {"type": "quit_app", "app": "Terminal"}
+  ]
+}
