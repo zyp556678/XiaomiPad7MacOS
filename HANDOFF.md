@@ -38,6 +38,7 @@
 - GitHub 仓库：`https://github.com/zyp556678/XiaomiPad7MacOS`（public，用户明确选择公开并包含 `research/`），本地 `D:\WorkSpace\XiaomiPad7MacOS` 已 `git init -b main`，提交 `6ab40d499d349712b8de29e94cb50b7740568dc7`（3299 files，约 96.6 MB，含 `research/`）与 `2e5b446`（切换 workflow runner 到 `macos-15-intel`）；远端 origin 已设；`uefi.img` 已从最新 HEAD 移除跟踪但仍在旧提交 `6ab40d4` 历史中（按用户选择“只删最新版”），本地保留并 exclude；工作流文件 `.github/workflows/macos-check.yml` 报告 macOS 系统/磁盘/工具。
 - 为下一轮诊断保留非文本版并构建带控制台参数的版本：已保存 `payload/payload-no-console.img`（sha256 `8ffff210...`）与 `boot/vendor_boot-no-console.img`（sha256 `5254ba1d...`）；新增 `--kernel-arg=-uketextconsole --kernel-arg=-v` 后重建 `payload/payload.img`（sha256 `3a51fea266336f52fdbbb1caa8e19d8128acff5a5f14fcef203ecbec6ac8ef66`）和 `boot/vendor_boot.img`（sha256 `bad713719f73211ea370c3a6310ffba7a6777286dc00cc2703b4b016908cc5db`，100,663,296 B），未刷入设备；等待设备进入 fastboot 后仅更新 B 槽。
 - 定位到 DEVELOPMENT 内核的 kprintf 门：`tree/.cache/xnu-work/pexpert/arm/pe_kprintf.c` 在 `#elif DEVELOPMENT` 下只有解析到 `-enable_kprintf_spam` 才把 `disable_kprintf_output=false`。因此重建 payload/vendor_boot，额外加入 `--kernel-arg=-enable_kprintf_spam`（加上此前的 `-uketextconsole -v`，总长 982/1000 bytes）：当前 `payload/payload.img` sha256 `4262fe7c3b76f00d32711f2577f04be6b24d799dde07b415a7cecf83ce20f3d7`、`boot/vendor_boot.img` 100,663,296 B sha256 `ea86aa1353ba2060ec16de73d7507c8177381af7a4b83e9f3871ea8cab212662`；该版本尚未刷入设备。
+- 2026-12-29 收尾：用户要求今天先结束并改回 Android（A 槽），明天继续。当前保存时设备不在 adb/fastboot（没有可执行 fastboot 命令的设备）；A 槽 `boot_a`/`vendor_boot_a` 与 userdata 从未写入。待用户重进 FASTBOOT 后第一件事执行 `fastboot set_active a` 再 `fastboot reboot` 回 Android；B 槽现有测试镜像保持不动，明天可重新进入 B 槽或用新诊断版（带 `-enable_kprintf_spam`，`boot/vendor_boot.img` sha256 `ea86aa13...`）复测。
 
 ## 已验证结果
 
@@ -56,8 +57,8 @@
 
 ## 下一步精确行动
 
-1. **等待用户把设备切到 fastboot（B 槽仍在运行旧测试镜像）**：请用户长按电源键约 10 秒关机，再同时按住音量下键 + 电源键开机，直到出现 fastboot/兔子界面后连电脑确认（`fastboot devices`）。设备进入 fastboot 后，先只读核对 `product: uke`、`unlocked: yes`、`current-slot: b`，然后仅把已构建的带 `-uketextconsole -v` 的 `boot/vendor_boot.img`（sha256 `bad71371...`）刷到 `vendor_boot_b`，`fastboot reboot` 再观察屏幕 XNU 文本/panic；不要写 A 槽、不要动 userdata。若用户想先恢复 Android，执行 `fastboot set_active a` 后 `fastboot reboot`。
-2. **回滚与备份边界**：A 槽 `boot_a`/`vendor_boot_a` 与 userdata 至今未写；B 槽已写入旧版 firmware-only `boot.img`（sha256 `bf92e655...`）和 `vendor_boot.img`（sha256 `5254ba1d...`）。当前仍没有设备 OS4.0.3.1 原厂 `boot_a`/`vendor_boot_a` 备份；vendor_boot 基座 header/table/bootconfig/vbmeta 来自 OS2.0.201.0 ROM（DTB 已换为板级 `9ddbe691...`）。任何进一步写入前必须保持 A 槽可用作为回滚。
+1. **先回滚到 Android A 槽并结束今天测试**：设备当前不在 fastboot；请用户长按电源键约 10 秒关机，再按住音量下键 + 电源键进入 FASTBOOT（出现 FASTBOOT 字样）；连接电脑确认 `fastboot devices` 后，只执行 `fastboot set_active a`、核对 `current-slot: a`，再 `fastboot reboot` 回 Android。A 槽与 userdata 全程未写入，不要刷写 A 槽；如需要可仅回滚不测试。
+2. **明天继续的状态**：B 槽保留上一轮诊断镜像（`-v -uketextconsole`，不含 `-enable_kprintf_spam`）；新诊断版 `boot/vendor_boot.img`（含 `-uketextconsole -v -enable_kprintf_spam`，100,663,296 B，sha256 `ea86aa1353ba2060ec16de73d7507c8177381af7a4b83e9f3871ea8cab212662`）尚未刷入。明天进入 fastboot 后，可只刷 `vendor_boot_b` 并 `fastboot set_active b` 复测，重点观察 XNU 文字/panic；随时用 `fastboot set_active a` 回滚。
 3. **安装完整 macOS 的缺口**：当前只有 boot/vendor_boot/payload，无 userdata/root macOS 镜像（当前 userdata 是 Android），也没有 QEMU 验证；`scripts/check-uke.py` 的 `mpss_region@8bc00000` 与注释 `XhciDxe` 计数、`check-prelink-xml.py` ARM64e 限制、`uefi.img` 来源 pin 缺口仍未解决；不能把 hand-off 当作可安装桌面。
 4. **保留隔离边界与产物管理**：所有后续产物继续只写 `B/xnu-build/out` 等隔离目录；不改原始七仓，不执行 sudo/apt。`data-dbr-26C5035r` artifact 于 2026-12-30T13:21:52Z 过期（隔离 `runtime/data.dbr` 已保存）；不要把 `uefi.img`、`data.dbr`、`unique-chip-id.txt`、`boot.img`/`vendor_boot.img` 提交到公开仓库；GitHub macOS 继续用 `macos-15-intel`。
 
