@@ -222,6 +222,12 @@ jobs:
           src = cut(src, '    # 6. Rewrite', '    run(strip,')
           src = src.replace("read('rustc', '--version')", "read(os.environ['RUSTC'], '--version')", 1)
           src = src.replace("    (res_dir / 'gpu-build.json')", "    identity['rust_revision'] = os.environ['RUST_REV']\n    identity['board_revision'] = os.environ['BOARD_REV']\n    (res_dir / 'gpu-build.json')", 1)
+          # Seal Info.plist and resources with the executable, before hashing it.
+          old_sign = "    run('codesign', '--force', '--sign', '-', '--identifier', IDENTIFIER, str(executable))\n"
+          digest = '    digest = hashlib.sha256(executable.read_bytes()).hexdigest()'
+          if src.count(old_sign) != 1 or src.count(digest) != 1:
+              raise SystemExit('unexpected builder signing or digest step')
+          src = src.replace(old_sign, '').replace(digest, old_sign.replace('str(executable)', 'str(bundle)') + digest)
           if re.search(r'pac_py|objcopy|boundary|PAC_SYMBOLS|rust-pac-rewrite|ptrauth_strip', src) or '*objects, raw_archive, *libs,' not in src:
               raise SystemExit('unexpected legacy boundary in generated build script')
           ast.parse(src)
@@ -239,8 +245,8 @@ jobs:
           bundle=NativeAdrenoMetalV2.bundle
           exe="$bundle/Contents/MacOS/NativeAdrenoMetalV2"
           shasum -a 256 -c NativeAdrenoMetalV2.sha256
-          /usr/bin/codesign --verify --strict "$exe"
-          /usr/bin/codesign --display --verbose=4 "$exe" 2> codesign.txt
+          /usr/bin/codesign --verify --strict --verbose=2 "$bundle"
+          /usr/bin/codesign --display --verbose=4 "$bundle" 2> codesign.txt
           xcrun otool -L "$exe"
           xcrun nm "$exe" > symbols.txt
           if grep -Eq 'nmb_pac_|vkGetInstanceProcAddr|vk_icdGetInstanceProcAddr' symbols.txt; then
