@@ -58,9 +58,22 @@ def load_upstream(path):
     return module
 
 
+def make_parents(path, uid=0, gid=0):
+    """Create missing parent directories; inside a home they must belong to the account, not root."""
+    missing = []
+    parent = path
+    while not parent.exists():
+        missing.append(parent)
+        parent = parent.parent
+    for directory in reversed(missing):
+        directory.mkdir()
+        os.chown(directory, uid, gid)
+        directory.chmod(0o755)
+
+
 def merge_plist(path, values, mode=0o644, uid=0, gid=0):
     """Merge values into an existing plist (binary plist written, as `defaults write` does)."""
-    path.parent.mkdir(parents=True, exist_ok=True)
+    make_parents(path.parent, uid, gid)
     current = plistlib.loads(path.read_bytes()) if path.is_file() else {}
     if not isinstance(current, dict):
         raise SystemExit(f'{path}: not a dictionary plist')
@@ -85,7 +98,7 @@ def add_secure_token(dslocal, name):
 
 def write_time_zone(mount, zone):
     path = mount / LOCALTIME
-    path.parent.mkdir(parents=True, exist_ok=True)
+    make_parents(path.parent)
     if path.is_symlink() or path.exists():
         path.unlink()
     os.symlink('/' + ZONEINFO + '/' + zone, path)
