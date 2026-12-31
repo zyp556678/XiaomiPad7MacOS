@@ -2,13 +2,18 @@ name: Check native arm64e callbacks
 
 on:
   workflow_dispatch:
+    inputs:
+      build_metal:
+        description: Build and upload the A732 Metal V2 bundle after callback checks
+        type: boolean
+        default: false
 
 permissions: {}
 
 jobs:
   callbacks:
     runs-on: macos-26
-    timeout-minutes: 35
+    timeout-minutes: 60
     env:
       DEVELOPER_DIR: /Applications/Xcode_26.6.app/Contents/Developer
       RUST_REV: 958e808fb9dde942d032fc755f0169ef37bce1ae
@@ -132,3 +137,139 @@ jobs:
             "./check-$opt"
             printf 'PASS: C/Rust callbacks in both directions at -O%s\n' "$opt"
           done
+
+      - name: Build the A732 Metal V2 bundle with native authentication
+        if: inputs.build_metal
+        shell: bash
+        env:
+          BOARD_REV: f1c1674e14f1ad101d6972ecd9927eb09b1be606
+          METAL_REV: 7035cd1f8272b02527fa684f9ede354aeb66fa4d
+          MESA_REV: 85fda3b36405bcaea8bffc64aa4f2651dc90770d
+          BUILDER_SHA256: d41e676cf46381864b91eac3ab8817c729733fe508a6adead89b3fe870189c69
+          MESA_PATCH_SHA256: 141a855982d14517c96935ca77781a7296830e53de47c75bbaf9d464aba120e5
+        run: |
+          set -euo pipefail
+          umask 077
+          root="$RUNNER_TEMP/arm64e-callbacks"
+          export CARGO_HOME="$root/cargo" TMPDIR="$root/tmp" DYLD_LIBRARY_PATH="$root/llvm/lib"
+          export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1
+          export RUSTC="$root/build/aarch64-apple-darwin/stage1/bin/rustc"
+          stage0="$root/build/aarch64-apple-darwin/stage0/bin"
+          cd "$root/source"
+          python3 -I x.py build --config "$root/bootstrap.toml" --stage 1 -j 3 library/std
+          host_libs="$("$RUSTC" --print target-libdir --target aarch64-apple-darwin)"
+          compgen -G "$host_libs/libstd-*.rlib" >/dev/null
+
+          # Install missing build dependencies only on the disposable hosted runner.
+          export HOMEBREW_NO_AUTO_UPDATE=1
+          for tool in bison flex glslang; do
+            if ! brew list --versions "$tool" >/dev/null 2>&1; then
+              brew install "$tool"
+            fi
+            export PATH="$(brew --prefix "$tool")/bin:$PATH"
+          done
+          command -v ninja >/dev/null || brew install ninja
+          for tool in ninja bison flex glslangValidator; do command -v "$tool"; done
+          python3 -m venv "$root/venv"
+          "$root/venv/bin/python" -m pip install meson==1.13.1 mako==1.3.10 PyYAML==6.0.3 packaging==25.0
+          export PATH="$root/venv/bin:$stage0:$PATH"
+          export RUSTC_BOOTSTRAP=1 MACOSX_DEPLOYMENT_TARGET=15.0
+
+          cd "$root"
+          fetch() {
+            git init -q "$1"
+            git -C "$1" -c core.hooksPath=/dev/null fetch --depth=1 "$2" "$3"
+            git -C "$1" -c core.hooksPath=/dev/null checkout --quiet --detach FETCH_HEAD
+            test "$(git -C "$1" rev-parse HEAD)" = "$3"
+          }
+          fetch metal https://github.com/TongHuaQWQ/NativeMetal.git "$METAL_REV"
+          python3 -I - <<'PY'
+          import json, os, pathlib
+          pin = json.loads(pathlib.Path('metal/manifests/mesa_pin.json').read_text())
+          if (pin['mesa_repository'], pin['mesa_commit']) != ('https://gitlab.freedesktop.org/mesa/mesa', os.environ['MESA_REV']):
+              raise SystemExit('unexpected Mesa pin')
+          PY
+          fetch mesa https://gitlab.freedesktop.org/mesa/mesa "$MESA_REV"
+          board="https://raw.githubusercontent.com/TongHuaQWQ/UniXNU-uke-macOS/$BOARD_REV"
+          curl -fsS --proto '=https' --max-time 60 "$board/scripts/build-nativemetal-v2.py" -o upstream-build.py
+          curl -fsS --proto '=https' --max-time 60 \
+            "$board/patches/mesa/0001-ir3-spill-sparse-next-use-distance.patch" -o mesa.patch
+          printf '%s  %s\n' "$BUILDER_SHA256" upstream-build.py "$MESA_PATCH_SHA256" mesa.patch | shasum -a 256 -c -
+          git -C mesa apply --check "$root/mesa.patch"
+          git -C mesa apply "$root/mesa.patch"
+
+          # Keep the pinned Mesa/ObjC++ build and use the compiler's direct arm64e ABI.
+          # The original script is never imported or executed.
+          python3 -I - <<'PY'
+          import ast, pathlib, re
+          upstream = pathlib.Path('upstream-build.py').read_text()
+          def cut(text, start, end):
+              if text.count(start) != 1 or text.count(end) != 1 or text.index(start) >= text.index(end):
+                  raise SystemExit(f'unexpected builder structure: {start}')
+              return text[:text.index(start)] + text[text.index(end):]
+          src = cut(upstream, 'PAC_SYMBOLS = (', 'def run(')
+          src = cut(src, "    ap.add_argument('--pac-rewriter'", "    ap.add_argument('--sdk'")
+          src = cut(src, '    pac_py = ', '    sdk = ')
+          src = cut(src, '    assert pac_py.', '    assert sdk.')
+          src = cut(src, '    objcopy = ', '    meson = ')
+          src = cut(src, '    boundary = ', '    # 4. Build Rust')
+          src = cut(src, '    archive = ', '    # 5. Link')
+          src = src.replace('*objects, boundary, archive, *libs,', '*objects, raw_archive, *libs,', 1)
+          src = cut(src, '    # 6. Rewrite', '    run(strip,')
+          src = src.replace("read('rustc', '--version')", "read(os.environ['RUSTC'], '--version')", 1)
+          src = src.replace("    (res_dir / 'gpu-build.json')", "    identity['rust_revision'] = os.environ['RUST_REV']\n    identity['board_revision'] = os.environ['BOARD_REV']\n    (res_dir / 'gpu-build.json')", 1)
+          if re.search(r'pac_py|objcopy|boundary|PAC_SYMBOLS|rust-pac-rewrite|ptrauth_strip', src) or '*objects, raw_archive, *libs,' not in src:
+              raise SystemExit('unexpected legacy boundary in generated build script')
+          ast.parse(src)
+          pathlib.Path('build-native.py').write_text(src)
+          PY
+          python3 -I "$root/build-native.py" --source "$root/metal" --mesa "$root/mesa" \
+            --mesa-build "$root/mesa-build" --output "$root/metal-out"
+
+      - name: Verify the signed bundle and isolate upload files
+        if: inputs.build_metal
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/arm64e-callbacks/metal-out"
+          bundle=NativeAdrenoMetalV2.bundle
+          exe="$bundle/Contents/MacOS/NativeAdrenoMetalV2"
+          shasum -a 256 -c NativeAdrenoMetalV2.sha256
+          /usr/bin/codesign --verify --strict "$exe"
+          /usr/bin/codesign --display --verbose=4 "$exe" 2> codesign.txt
+          xcrun otool -L "$exe"
+          xcrun nm "$exe" > symbols.txt
+          if grep -Eq 'nmb_pac_|vkGetInstanceProcAddr|vk_icdGetInstanceProcAddr' symbols.txt; then
+            echo 'Unexpected legacy bridge or Vulkan symbol' >&2
+            exit 1
+          fi
+          python3 -I - "$exe" <<'PY'
+          import json, os, pathlib, plistlib, re, struct, sys
+          exe = pathlib.Path(sys.argv[1])
+          with exe.open('rb') as f:
+              magic, cpu, subtype, filetype = struct.unpack('<4I', f.read(16))
+          if (magic, cpu, subtype & 0xffffff, filetype) != (0xfeedfacf, 0x100000c, 2, 8):
+              raise SystemExit('expected an arm64e Mach-O bundle')
+          info = plistlib.loads((exe.parent.parent / 'Info.plist').read_bytes())
+          if info.get('CFBundleExecutable') != exe.name or info.get('CFBundleIdentifier') != 'org.unixnu.NativeAdrenoMetalV2':
+              raise SystemExit('bundle Info.plist mismatch')
+          stamp = re.search(r'^CDHash=([0-9a-f]{40})$', pathlib.Path('codesign.txt').read_text(), re.M)
+          if stamp is None:
+              raise SystemExit('missing signing CDHash')
+          record = json.loads((exe.parent.parent / 'Resources/gpu-build.json').read_text())
+          if record.get('chip_id') != '0x43030b00' or record.get('rust_revision') != os.environ['RUST_REV']:
+              raise SystemExit('unexpected GPU or Rust revision')
+          record['cdhash'] = stamp[1]
+          pathlib.Path('bundle-verification.json').write_text(json.dumps(record, indent=2) + '\n')
+          PY
+          # Preserve macOS file modes in the artifact archive.
+          /usr/bin/tar -czf NativeAdrenoMetalV2-a732.tar.gz "$bundle" NativeAdrenoMetalV2.sha256 bundle-verification.json
+
+      - name: Upload the verified Metal V2 bundle
+        if: inputs.build_metal
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: uke-metal-v2-native-auth
+          path: ${{ runner.temp }}/arm64e-callbacks/metal-out/NativeAdrenoMetalV2-a732.tar.gz
+          if-no-files-found: error
+          retention-days: 7
