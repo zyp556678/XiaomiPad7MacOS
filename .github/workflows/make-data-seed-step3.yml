@@ -1,0 +1,135 @@
+name: Make macOS Data seed (Step 3 first-boot settings)
+
+on:
+  workflow_dispatch:
+    inputs:
+      user:
+        description: 'local administrator short name (dscl /Users/<name>)'
+        required: true
+        default: 'unixnu'
+      timezone:
+        description: 'IANA time zone (systemsetup -settimezone)'
+        required: true
+        default: 'Asia/Singapore'
+      locale:
+        description: 'AppleLocale (zh_CN / en_US)'
+        required: true
+        default: 'zh_CN'
+      language:
+        description: 'first AppleLanguages entry (zh-Hans-CN / en-US)'
+        required: true
+        default: 'zh-Hans-CN'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: make-data-seed-step3
+  cancel-in-progress: false
+
+jobs:
+  data-seed:
+    runs-on: macos-15-intel
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Require the seed password secret
+        shell: bash
+        env:
+          DATA_SEED_PASSWORD: ${{ secrets.DATA_SEED_PASSWORD }}
+        run: |
+          set -euo pipefail
+          if [ -z "${DATA_SEED_PASSWORD:-}" ]; then
+            echo "::error::repository secret DATA_SEED_PASSWORD is not set; refusing to build a seed without the admin password"
+            exit 1
+          fi
+
+      - name: Clone pinned helper scripts
+        shell: bash
+        run: |
+          set -euo pipefail
+          git clone --depth 1 https://github.com/TongHuaQWQ/UniXNU.git core
+          test "$(git -C core rev-parse HEAD)" = "daafee36c6f16d3d0734cf403170e074755ea6cb" || {
+            echo "core pin mismatch"; exit 1;
+          }
+          git -C core submodule update --init --depth 1 -- drivers/DarwinBoot
+          mkdir -p core/build out
+
+      - name: Install ipsw tool
+        shell: bash
+        run: brew install blacktop/tap/ipsw
+
+      - name: Download and decrypt 26C5035r OS image
+        id: osimage
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import sys
+          from pathlib import Path
+          sys.path.insert(0, str(Path("core/scripts").resolve()))
+          from unixnu import ipsw
+
+          class Ctx:
+              board = {"ipsw": {
+                  "url": "https://updates.cdn-apple.com/2026FallSeed/53df7654-4865-4259-8dae-30177b76f104/UniversalMac_27.3_26C5035r_Restore.ipsw",
+                  "product": "Mac17,11",
+                  "version": "27.3",
+                  "build": "26C5035r",
+                  "device_class": "k114cap",
+                  "chip_id": 24656,
+                  "board_id": 4,
+                  "sha256": {
+                      "141-22233-021.dmg.aea": "b7dbb5c6c3ee18ba43fcccb2e865aee008e4388f634bcfbd611b93bf9907d434",
+                      "141-22145-021.dmg.aea": "00f80636bede8b709d0f6342ebefef3ec25ac43b3db03e544f4ccf692ada736d",
+                      "141-22106-021.dmg": "797bb1e07e354e80e75d3be2658d8f586b343dbdc05cb93cb880e772ab0d23d1",
+                      "141-22233-021.dmg.aea.trustcache": "6bc49e0dffade1c61401fd3e087636627f1ae7eca26df9b8890b1cb78ffb2963",
+                      "141-22145-021.dmg.aea.trustcache": "613d7972025f35c9b22993032fb4643fc7d9df9253778d6cd0734af9a19dff99",
+                      "141-22106-021.dmg.trustcache": "ec5028bf90a6341a267f37356573a007fdbb9b5a2574eb9eae019715b589523c",
+                  },
+              }}
+              out_root = Path("out").resolve()
+
+              def option_text(self, *args):
+                  return None
+
+              def option(self, *args):
+                  return None
+
+          source = ipsw.Ipsw(Ctx())
+          path = source.disk_image("OS")
+          Path("out/os-image.path").write_text(str(path))
+          print("OS_IMAGE=" + str(path))
+          PY
+          test -s "$(cat out/os-image.path)"
+
+      - name: Generate Step 3 data.dbr
+        shell: bash
+        env:
+          DATA_SEED_PASSWORD: ${{ secrets.DATA_SEED_PASSWORD }}
+          SEED_USER: ${{ inputs.user }}
+          SEED_TIMEZONE: ${{ inputs.timezone }}
+          SEED_LOCALE: ${{ inputs.locale }}
+          SEED_LANGUAGE: ${{ inputs.language }}
+        run: |
+          set -euo pipefail
+          OS_DMG="$(cat out/os-image.path)"
+          ls -lh "$OS_DMG"
+          sudo --preserve-env=DATA_SEED_PASSWORD "$(command -v python3)" -I .github/scripts/make-uke-data-seed-step3.py \
+            "$OS_DMG" out/data.dbr --gib 192 \
+            --volume-uuid BB2462E2-040E-4F82-9C69-CACB7A872551 \
+            --user "$SEED_USER" --timezone "$SEED_TIMEZONE" --locale "$SEED_LOCALE" --language "$SEED_LANGUAGE" \
+            --skip-setup --auto-login \
+            --report out/step3-seed-report.json
+          ls -lh out/data.dbr out/step3-seed-report.json
+          shasum -a 256 out/data.dbr
+
+      - name: Upload Step 3 seed artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: data-dbr-26C5035r-step3
+          path: |
+            out/data.dbr
+            out/step3-seed-report.json
+          retention-days: 1
