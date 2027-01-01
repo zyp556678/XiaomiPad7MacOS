@@ -111,9 +111,14 @@ jobs:
           fi
           cp "$FOUND" out/bluetoothd.orig
           ls -l out/bluetoothd.orig
-          GOT="$(shasum -a 256 out/bluetoothd.orig | awk '{print $1}')"
-          echo "bluetoothd sha256=$GOT"
-          test "$GOT" = "82e244d5dcafbc150e820416ac7037debc9def106eae043ee51ed4e2c84e7721"
+          echo "universal sha256=$(shasum -a 256 out/bluetoothd.orig | awk '{print $1}')"
+          # build-userland.py thins macOS's universal bluetoothd to arm64e before
+          # patching; QcaBluetooth's native_macos27.py pins that arm64e slice.
+          lipo out/bluetoothd.orig -thin arm64e -output out/bluetoothd.arm64e
+          ARM="$(shasum -a 256 out/bluetoothd.arm64e | awk '{print $1}')"
+          echo "arm64e slice sha256=$ARM bytes=$(stat -f%z out/bluetoothd.arm64e)"
+          test "$ARM" = "82e244d5dcafbc150e820416ac7037debc9def106eae043ee51ed4e2c84e7721"
+          rm -f out/bluetoothd.arm64e
 
       - name: Upload stock bluetoothd
         uses: actions/upload-artifact@v4
