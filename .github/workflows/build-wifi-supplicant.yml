@@ -95,10 +95,11 @@ jobs:
           data = binary.read_bytes()
           if int.from_bytes(data[:4], 'little') not in (0xfeedfacf, 0xfeedface):
               raise SystemExit('supplicant is not a Mach-O')
-          entitlements = Path('entitlements.plist')
-          entitlements.write_bytes(plistlib.dumps({'com.apple.private.security.no-container': True}))
+          # No entitlements: a root LaunchDaemon on macOS needs none, and the
+          # owner binaries already trusted on uke (bootshim/apfs_boot_util) are
+          # ad-hoc signed without any.
           subprocess.run(['codesign', '--force', '--sign', '-', '--pagesize', '4096', '--identifier',
-                          'org.unixnu.wifi.supplicant', '--entitlements', str(entitlements), str(binary)], check=True)
+                          'org.unixnu.wifi.supplicant', str(binary)], check=True)
           subprocess.run(['codesign', '--verify', '--strict', str(binary)], check=True)
           detail = subprocess.run(['codesign', '--display', '--verbose=4', str(binary)], check=True,
                                   capture_output=True, text=True).stderr
@@ -118,7 +119,6 @@ jobs:
           out.mkdir(exist_ok=True)
           (out / 'supplicant-report.json').write_text(json.dumps(report, indent=2) + '\n')
           (out / 'unixnu-wpa_supplicant').write_bytes(binary.read_bytes())
-          (out / 'entitlements.plist').write_bytes(entitlements.read_bytes())
           print(json.dumps({k: report[k] for k in ('cdhash', 'bytes', 'sha256', 'driver_commit', 'target')}, indent=1))
           PY
 
@@ -129,6 +129,5 @@ jobs:
           path: |
             out/unixnu-wpa_supplicant
             out/supplicant-report.json
-            out/entitlements.plist
           retention-days: 1
           if-no-files-found: error
