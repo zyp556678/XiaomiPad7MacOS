@@ -1,0 +1,174 @@
+name: Build uke Bluetooth userland (macOS 27.3)
+
+# The uke kernel payload carries QcaBluetooth / BluetoothProbe (/dev/cu.BLTH,
+# WCN6750 over UART10), but the flashed vendor_boot was built without
+# `bluetooth=1` in its default args and without the Bluetooth userspace
+# runtime in its addon: no patched bluetoothd / BlueTool / QcaBTType0.dylib.
+# This workflow extracts the stock 26C5035r bluetoothd from the decrypted OS
+# image (macos-15-intel, same helper as the Step 3 seed build) and builds the
+# signed macOS 27.3 userland with the pinned drivers/QcaBluetooth tooling
+# (macos-latest, Xcode SDK + codesign + lipo). Firmware (msbtfw12.mbn/.tlv,
+# msnv12.bin) is staged separately from the manifest-pinned hashes.
+
+on:
+  workflow_dispatch:
+    inputs:
+      device_commit:
+        description: 'TongHuaQWQ/UniXNU-uke-macOS commit providing drivers/QcaBluetooth'
+        required: true
+        default: 'f1c1674e14f1ad101d6972ecd9927eb09b1be606'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-bt-userland
+  cancel-in-progress: false
+
+jobs:
+  os-bluetoothd:
+    runs-on: macos-15-intel
+    timeout-minutes: 90
+    steps:
+      - name: Clone pinned ipsw helper
+        shell: bash
+        run: |
+          set -euo pipefail
+          git clone --depth 1 https://github.com/TongHuaQWQ/UniXNU.git core
+          test "$(git -C core rev-parse HEAD)" = "daafee36c6f16d3d0734cf403170e074755ea6cb" || {
+            echo "core pin mismatch"; exit 1;
+          }
+          git -C core submodule update --init --depth 1 -- drivers/DarwinBoot
+          mkdir -p core/build out
+
+      - name: Install ipsw tool
+        shell: bash
+        run: brew install blacktop/tap/ipsw
+
+      - name: Download and decrypt 26C5035r OS image
+        id: osimage
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import sys
+          from pathlib import Path
+          sys.path.insert(0, str(Path("core/scripts").resolve()))
+          from unixnu import ipsw
+
+          class Ctx:
+              board = {"ipsw": {
+                  "url": "https://updates.cdn-apple.com/2026FallSeed/53df7654-4865-4259-8dae-30177b76f104/UniversalMac_27.3_26C5035r_Restore.ipsw",
+                  "product": "Mac17,11",
+                  "version": "27.3",
+                  "build": "26C5035r",
+                  "device_class": "k114cap",
+                  "chip_id": 24656,
+                  "board_id": 4,
+                  "sha256": {
+                      "141-22233-021.dmg.aea": "b7dbb5c6c3ee18ba43fcccb2e865aee008e4388f634bcfbd611b93bf9907d434",
+                      "141-22145-021.dmg.aea": "00f80636bede8b709d0f6342ebefef3ec25ac43b3db03e544f4ccf692ada736d",
+                      "141-22106-021.dmg": "797bb1e07e354e80e75d3be2658d8f586b343dbdc05cb93cb880e772ab0d23d1",
+                      "141-22233-021.dmg.aea.trustcache": "6bc49e0dffade1c61401fd3e087636627f1ae7eca26df9b8890b1cb78ffb2963",
+                      "141-22145-021.dmg.aea.trustcache": "613d7972025f35c9b22993032fb4643fc7d9df9253778d6cd0734af9a19dff99",
+                      "141-22106-021.dmg.trustcache": "ec5028bf90a6341a267f37356573a007fdbb9b5a2574eb9eae019715b589523c",
+                  },
+              }}
+              out_root = Path("out").resolve()
+
+              def option_text(self, *args):
+                  return None
+
+              def option(self, *args):
+                  return None
+
+          source = ipsw.Ipsw(Ctx())
+          path = source.disk_image("OS")
+          Path("out/os-image.path").write_text(str(path))
+          print("OS_IMAGE=" + str(path))
+          PY
+          test -s "$(cat out/os-image.path)"
+
+      - name: Extract stock bluetoothd
+        shell: bash
+        run: |
+          set -euo pipefail
+          OS_DMG="$(cat out/os-image.path)"
+          ls -lh "$OS_DMG"
+          MNT="$RUNNER_TEMP/os-mnt"
+          mkdir -p "$MNT"
+          hdiutil attach "$OS_DMG" -readonly -nobrowse -mountpoint "$MNT"
+          cleanup() { hdiutil detach "$MNT" -force >/dev/null 2>&1 || true; }
+          trap cleanup EXIT
+          FOUND=""
+          for p in "$MNT/usr/sbin/bluetoothd" "$MNT/System/Volumes/Preboot/Cryptexes/OS/usr/sbin/bluetoothd"; do
+            if [ -f "$p" ]; then FOUND="$p"; break; fi
+          done
+          if [ -z "$FOUND" ]; then
+            echo "bluetoothd not found; top-level:"; ls "$MNT" | head -n 20
+            find "$MNT" -maxdepth 6 -name bluetoothd 2>/dev/null | head -n 5
+            exit 1
+          fi
+          cp "$FOUND" out/bluetoothd.orig
+          ls -l out/bluetoothd.orig
+          GOT="$(shasum -a 256 out/bluetoothd.orig | awk '{print $1}')"
+          echo "bluetoothd sha256=$GOT"
+          test "$GOT" = "82e244d5dcafbc150e820416ac7037debc9def106eae043ee51ed4e2c84e7721"
+
+      - name: Upload stock bluetoothd
+        uses: actions/upload-artifact@v4
+        with:
+          name: uke-os-bluetoothd-26C5035r
+          path: out/bluetoothd.orig
+          retention-days: 1
+          if-no-files-found: error
+
+  bt-userland:
+    needs: os-bluetoothd
+    runs-on: macos-latest
+    timeout-minutes: 45
+    steps:
+      - name: Download stock bluetoothd
+        uses: actions/download-artifact@v4
+        with:
+          name: uke-os-bluetoothd-26C5035r
+          path: out
+
+      - name: Check out the pinned device Bluetooth module
+        shell: bash
+        env:
+          DEVICE_COMMIT: ${{ inputs.device_commit }}
+        run: |
+          set -euo pipefail
+          git init -q uke-device
+          git -C uke-device remote add origin https://github.com/TongHuaQWQ/UniXNU-uke-macOS.git
+          git -C uke-device fetch -q --depth 1 origin "$DEVICE_COMMIT"
+          git -C uke-device checkout -q --detach FETCH_HEAD
+          test "$(git -C uke-device rev-parse HEAD)" = "$DEVICE_COMMIT"
+          git -C uke-device log -1 --format='%H %s'
+
+      - name: Report the runner toolchain
+        shell: bash
+        run: |
+          set -euo pipefail
+          xcodebuild -version
+          xcrun --sdk macosx --show-sdk-version
+          clang --version | head -1
+
+      - name: Build signed BlueTool, bluetoothd and QcaBTType0.dylib
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 uke-device/drivers/QcaBluetooth/tools/build-userland.py out/userland \
+            --bluetoothd out/bluetoothd.orig --os macos27
+          cat out/userland/report.json
+          ls -lR out/userland | head -n 40
+
+      - name: Upload Bluetooth userland
+        uses: actions/upload-artifact@v4
+        with:
+          name: uke-bt-userland-26C5035r
+          path: |
+            out/userland
+          retention-days: 1
+          if-no-files-found: error
